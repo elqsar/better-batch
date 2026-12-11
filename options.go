@@ -3,6 +3,7 @@ package batch
 import (
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/elqsar/better-batch/internal/wal"
@@ -81,7 +82,7 @@ func defaults() config {
 		flushInterval:      time.Second,
 		maxInFlight:        1,
 		policy:             Block(),
-		backoff:            Backoff{Jitter: 0.2}.withDefaults(),
+		backoff:            Backoff{Jitter: 0.2},
 		maxAttempts:        0, // retry forever; a durable buffer should not drop by default
 		dlqAttempts:        3,
 		checkpointInterval: 200 * time.Millisecond,
@@ -154,6 +155,21 @@ func (c *config) validate() error {
 	}
 	if c.dlqAttempts < 0 {
 		bad("WithDeadLetterRetry", "negative maxAttempts %d", c.dlqAttempts)
+	}
+	checkBackoff := func(option string, b Backoff) {
+		if b.Initial < 0 || b.Max < 0 {
+			bad(option, "negative backoff duration (Initial=%v, Max=%v)", b.Initial, b.Max)
+		}
+		if b.Factor < 0 || math.IsNaN(b.Factor) || math.IsInf(b.Factor, 0) {
+			bad(option, "invalid backoff factor %v", b.Factor)
+		}
+		if b.Jitter < 0 || b.Jitter > 1 || math.IsNaN(b.Jitter) {
+			bad(option, "jitter %v outside 0..1", b.Jitter)
+		}
+	}
+	checkBackoff("WithRetry", c.backoff)
+	if c.dlqBackoff != nil {
+		checkBackoff("WithDeadLetterRetry", *c.dlqBackoff)
 	}
 	if c.checkpointInterval < 0 {
 		bad("WithCheckpointInterval", "negative interval %v", c.checkpointInterval)
@@ -240,7 +256,7 @@ func WithOnFull(p Policy) Option {
 // that shared an outage from retrying in lockstep.
 func WithRetry(b Backoff, maxAttempts int) Option {
 	return func(c *config) {
-		c.backoff = b.withDefaults()
+		c.backoff = b
 		c.maxAttempts = maxAttempts
 	}
 }
@@ -261,7 +277,7 @@ func WithDeadLetter[T any](s Sink[T]) Option {
 // A zero field in b takes its default, exactly as in WithRetry.
 func WithDeadLetterRetry(b Backoff, maxAttempts int) Option {
 	return func(c *config) {
-		d := b.withDefaults()
+		d := b
 		c.dlqBackoff = &d
 		c.dlqAttempts = maxAttempts
 	}

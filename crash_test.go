@@ -104,6 +104,11 @@ func runCrashChild(dir string) {
 		if _, err := accepted.WriteString(strconv.Itoa(i) + "\n"); err != nil {
 			os.Exit(4)
 		}
+		if i == 9 {
+			// Signal the parent once enough records are accepted, so the test
+			// does not flake on a slow runner before the child has warmed up.
+			os.Stdout.Write([]byte{'\n'})
+		}
 	}
 }
 
@@ -115,11 +120,29 @@ func TestAtLeastOnceAcrossSIGKILL(t *testing.T) {
 
 	cmd := exec.Command(os.Args[0], "-test.run=TestAtLeastOnceAcrossSIGKILL")
 	cmd.Env = append(os.Environ(), crashChildEnv+"="+dir)
-	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	cmd.Stderr = os.Stderr
+	ready, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("pipe writer: %v", err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start writer: %v", err)
 	}
-	time.Sleep(700 * time.Millisecond)
+	started := make(chan error, 1)
+	go func() {
+		_, err := ready.Read(make([]byte, 1))
+		started <- err
+	}()
+	select {
+	case err := <-started:
+		if err != nil {
+			t.Fatalf("writer exited before accepting enough records: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("writer accepted fewer than 10 records in 30s")
+	}
+	time.Sleep(150 * time.Millisecond)
 	if err := cmd.Process.Kill(); err != nil {
 		t.Fatalf("kill writer: %v", err)
 	}

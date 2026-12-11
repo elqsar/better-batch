@@ -17,10 +17,16 @@ var (
 	// ErrFull means the buffer is at capacity and the policy chose to reject.
 	ErrFull = errors.New("batch: buffer is full")
 
-	// ErrTooLarge means the write is larger than the buffer's entire configured
-	// capacity, so no amount of draining can ever admit it. Unlike ErrFull it is
-	// permanent: retrying the same write always fails.
+	// ErrTooLarge means a write is larger than the buffer can ever accept —
+	// either exceeding the configured capacity (WithCapacity) or a single
+	// record exceeding WithMaxRecordBytes — or Open encountered a stored record
+	// above WithMaxRecordBytes. Unlike ErrFull it is permanent: retrying the
+	// same write always fails.
 	ErrTooLarge = errors.New("batch: write exceeds buffer capacity")
+
+	// ErrCorrupt means Open or the flusher found on-disk log damage or missing
+	// segments that cannot be safely skipped without losing durable records.
+	ErrCorrupt = errors.New("batch: log is corrupt")
 
 	// ErrClosed means the buffer is closing or closed and accepts no writes.
 	ErrClosed = errors.New("batch: buffer is closed")
@@ -107,9 +113,13 @@ type Buffer[T any] struct {
 	acks *ackTracker
 
 	// Accounting for the unflushed backlog, which is what capacity limits and
-	// the backpressure policy are measured against.
+	// the backpressure policy are measured against. capMu serialises reserve so
+	// concurrent writers cannot speculatively push counters over a limit and
+	// spuriously reject or drop each other.
+	capMu          sync.Mutex
 	pendingRecords atomic.Int64
 	pendingBytes   atomic.Int64
+	started        time.Time  // monotonic clock origin for ages
 	ages           ageTracker // age of the oldest unflushed record
 	sinkFailures   atomic.Int64
 
@@ -122,7 +132,10 @@ type Buffer[T any] struct {
 	// not zero sinkFailures while another batch is still failing: a destination
 	// that rejects one batch and takes every other one is exactly the case the
 	// counter exists to report, and the successes would otherwise erase it.
-	failingBatches atomic.Int64
+	// failMu keeps failingBatches and sinkFailures updates ordered across
+	// concurrent deliveries while sinkFailures stays atomic for Stats reads.
+	failMu         sync.Mutex
+	failingBatches int64
 
 	// floor is the LSN below which records have been abandoned by DropOldest.
 	floor atomic.Uint64
@@ -145,6 +158,7 @@ type Buffer[T any] struct {
 	closing  chan struct{} // writers stop waiting for space
 	drainNow chan struct{} // flusher drains what is left and exits
 	abort    chan struct{} // deliveries stop retrying
+	failed   chan struct{} // closed once when the buffer enters a fatal error
 	drained  chan struct{} // closed once the flusher has exited
 
 	deliveries sync.WaitGroup
@@ -189,6 +203,11 @@ func Open[T any](dir string, sink Sink[T], codec Codec[T], opts ...Option) (*Buf
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	cfg.backoff = cfg.backoff.withDefaults()
+	if cfg.dlqBackoff != nil {
+		d := cfg.dlqBackoff.withDefaults()
+		cfg.dlqBackoff = &d
+	}
 	cfg.wal.SyncMode, _ = walSyncMode(cfg.syncMode)
 
 	var dlq Sink[T]
@@ -202,7 +221,7 @@ func Open[T any](dir string, sink Sink[T], codec Codec[T], opts ...Option) (*Buf
 
 	log, err := wal.Open(dir, cfg.wal)
 	if err != nil {
-		return nil, err
+		return nil, wrapWALError(err)
 	}
 	checkpoint, err := wal.ReadCheckpoint(dir)
 	if err != nil {
@@ -218,8 +237,8 @@ func Open[T any](dir string, sink Sink[T], codec Codec[T], opts ...Option) (*Buf
 	// stretch, so it is left to an operator, as damage is.
 	if prev := log.FirstPrevEnd(); prev > checkpoint {
 		log.Close()
-		return nil, fmt.Errorf("%w: first segment follows LSN %d but the checkpoint is %d: segments holding LSNs %d-%d are missing",
-			wal.ErrCorrupt, prev, checkpoint, checkpoint+1, prev)
+		return nil, fmt.Errorf("%w: %w: first segment follows LSN %d but the checkpoint is %d: segments holding LSNs %d-%d are missing",
+			ErrCorrupt, wal.ErrCorrupt, prev, checkpoint, checkpoint+1, prev)
 	}
 	persisted := checkpoint
 	// The mark has to name a place the log can actually resume from, and it can
@@ -261,6 +280,7 @@ func Open[T any](dir string, sink Sink[T], codec Codec[T], opts ...Option) (*Buf
 		dlq:      dlq,
 		codec:    codec,
 		cfg:      cfg,
+		started:  time.Now(),
 		acks:     newAckTracker(checkpoint),
 		space:    newGate(),
 		progress: newGate(),
@@ -270,6 +290,7 @@ func Open[T any](dir string, sink Sink[T], codec Codec[T], opts ...Option) (*Buf
 		closing:  make(chan struct{}),
 		drainNow: make(chan struct{}),
 		abort:    make(chan struct{}),
+		failed:   make(chan struct{}),
 		drained:  make(chan struct{}),
 		cpStop:   make(chan struct{}),
 		cpDone:   make(chan struct{}),
@@ -325,7 +346,7 @@ func (b *Buffer[T]) countBacklog(from uint64) error {
 	if records > 0 {
 		// The true write times predate this process; dating the inherited
 		// backlog from Open is the conservative choice available.
-		b.ages.note(last, time.Now().UnixNano())
+		b.ages.note(last, b.now())
 	}
 	return nil
 }
@@ -430,6 +451,9 @@ func (b *Buffer[T]) WriteBatch(ctx context.Context, vs ...T) error {
 			b.fail(fmt.Errorf("batch: append: %w", err))
 			return b.failure()
 		}
+		if errors.Is(err, wal.ErrRecordTooLarge) {
+			return fmt.Errorf("%w: %w", ErrTooLarge, err)
+		}
 		if !isDiskFull(err) {
 			return fmt.Errorf("batch: append: %w", err)
 		}
@@ -445,6 +469,9 @@ func (b *Buffer[T]) WriteBatch(ctx context.Context, vs ...T) error {
 
 // onDiskFull runs the backpressure policy for a write the log had no room for.
 func (b *Buffer[T]) onDiskFull(ctx context.Context, pc *policyCtx, n, size int64, attempt int, began time.Time) (bool, error) {
+	if err := b.failure(); err != nil {
+		return false, err
+	}
 	b.counters.diskFull.Add(1)
 
 	// Take the gate before deciding, so space freed while the policy runs
@@ -476,6 +503,8 @@ func (b *Buffer[T]) onDiskFull(ctx context.Context, pc *policyCtx, n, size int64
 	select {
 	case <-waiting:
 	case <-timer.C:
+	case <-b.failed:
+		return false, b.failure()
 	case <-ctx.Done():
 		return false, ctx.Err()
 	case <-b.closing:
@@ -539,14 +568,16 @@ func (b *Buffer[T]) fits(n, size int64) error {
 
 // reserve takes capacity if it is available, all or nothing.
 func (b *Buffer[T]) reserve(n, size int64) bool {
-	records := b.pendingRecords.Add(n)
-	bytes := b.pendingBytes.Add(size)
+	b.capMu.Lock()
+	defer b.capMu.Unlock()
+	records := b.pendingRecords.Load() + n
+	bytes := b.pendingBytes.Load() + size
 	if (b.cfg.maxRecords > 0 && records > b.cfg.maxRecords) ||
 		(b.cfg.maxBytes > 0 && bytes > b.cfg.maxBytes) {
-		b.pendingRecords.Add(-n)
-		b.pendingBytes.Add(-size)
 		return false
 	}
+	b.pendingRecords.Add(n)
+	b.pendingBytes.Add(size)
 	return true
 }
 
@@ -557,7 +588,7 @@ func (b *Buffer[T]) accept(last uint64, n, size int64) {
 	// Note the age before the observer callback: the records are durable, so
 	// the flusher may already be delivering them, and OnWrite is the caller's
 	// code and free to take as long as it likes.
-	b.ages.note(last, time.Now().UnixNano())
+	b.ages.note(last, b.now())
 	b.wrote(int(n), int(size))
 	b.nudge()
 }
@@ -574,6 +605,9 @@ func (b *Buffer[T]) settle(c wal.Commit, n, size int64) {
 	b.writers.Go(func() {
 		if err := b.log.Await(context.Background(), c); err != nil {
 			b.release(n, size) // rolled back: the records never existed
+			if errors.Is(err, wal.ErrBroken) {
+				b.fail(fmt.Errorf("batch: append: %w", err))
+			}
 			return
 		}
 		b.accept(c.Last, n, size)
@@ -591,20 +625,25 @@ func (b *Buffer[T]) release(n, size int64) {
 func (b *Buffer[T]) admit(ctx context.Context, pc *policyCtx, n, size int64, began time.Time) (bool, error) {
 	wait := blockRetryFloor
 	for attempt := 1; ; attempt++ {
+		// Check failure, cancellation and shutdown before reserving so a writer
+		// that woke on a race with ctx.Done, Close or a fatal error does not
+		// admit and stage records it should reject.
+		if err := b.failure(); err != nil {
+			return false, err
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		select {
+		case <-b.closing:
+			return false, ErrClosed
+		default:
+		}
 		// Take the gate before testing capacity, so a release that happens
 		// between the test and the wait cannot be missed.
 		waiting := b.space.wait()
 		if b.reserve(n, size) {
 			return true, nil
-		}
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		// A writer already parked here has to learn about a buffer that failed
-		// while it waited: the space it wants is never coming, because the
-		// flusher that would release it has stopped.
-		if err := b.failure(); err != nil {
-			return false, err
 		}
 
 		st := b.state(attempt, time.Since(began))
@@ -631,6 +670,9 @@ func (b *Buffer[T]) admit(ctx context.Context, pc *policyCtx, n, size int64, beg
 		select {
 		case <-waiting:
 		case <-timer.C:
+		case <-b.failed:
+			timer.Stop()
+			return false, b.failure()
 		case <-ctx.Done():
 			timer.Stop()
 			return false, ctx.Err()
@@ -725,8 +767,21 @@ func (b *Buffer[T]) raiseFloor(to uint64) {
 	}
 }
 
+func (b *Buffer[T]) now() int64 { return int64(time.Since(b.started)) }
+
+func wrapWALError(err error) error {
+	switch {
+	case errors.Is(err, wal.ErrCorrupt):
+		return fmt.Errorf("%w: %w", ErrCorrupt, err)
+	case errors.Is(err, wal.ErrRecordTooLarge):
+		return fmt.Errorf("%w: %w", ErrTooLarge, err)
+	default:
+		return err
+	}
+}
+
 func (b *Buffer[T]) state(attempt int, waited time.Duration) State {
-	age := b.ages.oldest(time.Now().UnixNano())
+	age := b.ages.oldest(b.now())
 	return State{
 		Records:      b.pendingRecords.Load(),
 		Bytes:        b.pendingBytes.Load(),

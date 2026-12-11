@@ -141,6 +141,12 @@ type dispatcher struct {
 	ch      chan func()
 	done    chan struct{}
 	dropped atomic.Uint64
+
+	// seq increments on entry to and exit from call: odd while a hook is
+	// executing on this dispatcher, even while idle. Comparing seq across Close
+	// tells this dispatcher's own hook apart from another buffer's dispatcher
+	// calling Close.
+	seq atomic.Uint64
 }
 
 func newDispatcher(queue int) *dispatcher {
@@ -171,12 +177,21 @@ func (d *dispatcher) run() {
 // after it down with the goroutine. The count lands in Stats().ObserverDropped,
 // so it shows up rather than being swallowed.
 func (d *dispatcher) call(f func()) {
+	d.seq.Add(1)
 	defer func() {
+		d.seq.Add(1)
 		if recover() != nil {
 			d.dropped.Add(1)
 		}
 	}()
 	f()
+}
+
+// onGoroutine reports whether the calling goroutine could be executing the
+// hook that was active when seq was sampled. If this dispatcher's own hook
+// called Close, seq was odd on entry and cannot change until Close returns.
+func (d *dispatcher) onGoroutine(seq uint64) bool {
+	return seq%2 == 1 && d.seq.Load() == seq && inDispatcher()
 }
 
 func (d *dispatcher) stop() { close(d.ch) }

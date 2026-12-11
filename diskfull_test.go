@@ -310,3 +310,48 @@ func TestBrokenLogFailsInsteadOfRetryingForever(t *testing.T) {
 		t.Fatal("Stats.Err is nil; a broken log has to be visible to a caller polling stats")
 	}
 }
+
+// A writer parked on a full disk while capacity is still open must wake and
+// fail with ErrFailed once the buffer itself fails, rather than spinning in
+// onDiskFull forever behind a stopped flusher.
+func TestDiskFullExitsWhenBufferFails(t *testing.T) {
+	var failing atomic.Bool
+	releaseSink := make(chan struct{})
+	sink := SinkFunc[string](func(context.Context, Batch[string]) error {
+		<-releaseSink
+		return errSink
+	})
+	b := openBuf(t, t.TempDir(), sink, fast(
+		WithOnFull(Block()),
+		WithOnSinkError(func(SinkFailure) RetryDecision { return RetryDecision{Action: FailBuffer} }),
+		withWriteFault(enospcAfter(&failing)),
+	)...)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = b.Close(ctx)
+	}()
+
+	if err := b.Write(context.Background(), "first"); err != nil {
+		t.Fatal(err)
+	}
+	failing.Store(true)
+
+	writeErr := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		writeErr <- b.Write(ctx, "second")
+	}()
+	waitFor(t, 2*time.Second, func() bool { return b.Stats().DiskFullEvents > 0 })
+	close(releaseSink)
+
+	select {
+	case err := <-writeErr:
+		if !errors.Is(err, ErrFailed) {
+			t.Fatalf("Write parked on full disk = %v, want ErrFailed once buffer failed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Write stayed stuck in onDiskFull after the buffer failed")
+	}
+}
