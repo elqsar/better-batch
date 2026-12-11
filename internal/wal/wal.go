@@ -160,7 +160,7 @@ type Log struct {
 	mu      sync.Mutex
 	truncMu sync.Mutex // serialises Truncate file removals against l.segs updates
 	segs    []*segment
-	active *segment
+	active  *segment
 
 	nextLSN  uint64 // LSN the next appended record will get
 	firstLSN uint64 // lowest LSN still on disk
