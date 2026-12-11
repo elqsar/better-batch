@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	batch "github.com/elqsar/better-batch"
 
@@ -204,5 +205,13 @@ func TestNewRejectsBadArguments(t *testing.T) {
 		if f() == nil {
 			t.Errorf("%s: New succeeded", name)
 		}
+	}
+}
+
+func TestClassifyPreservesRetryAfter(t *testing.T) {
+	err := batch.RetryAfter(7*time.Second, errors.New("throttled"))
+	got := Classify(batch.SinkFailure{DeadLetter: true, Err: err})
+	if got.Action != batch.RetryBatch || got.After != 7*time.Second {
+		t.Fatalf("Classify(RetryAfter) = %+v, want {Action:retry After:7s}", got)
 	}
 }
