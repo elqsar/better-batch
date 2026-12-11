@@ -3,6 +3,7 @@ package clickhouse
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	batch "github.com/elqsar/better-batch"
 
@@ -64,7 +65,8 @@ func exceptionCode(err error) (int32, bool) {
 // configured ladder, which is safe but never gets anywhere.
 //
 // A batch the sink marked with batch.ErrPermanent is dead-lettered, as it
-// would be without a handler; anything else is retried.
+// would be without a handler; a RetryAfter delay is preserved; anything else is
+// retried.
 func Classify(f batch.SinkFailure) batch.RetryDecision {
 	if errors.Is(f.Err, errRowShape) {
 		return batch.RetryDecision{Action: batch.FailBuffer}
@@ -74,6 +76,12 @@ func Classify(f batch.SinkFailure) batch.RetryDecision {
 	}
 	if errors.Is(f.Err, batch.ErrPermanent) {
 		return batch.RetryDecision{Action: batch.DeadLetterBatch}
+	}
+	if ra, ok := errors.AsType[interface {
+		error
+		RetryDelay() time.Duration
+	}](f.Err); ok {
+		return batch.RetryDecision{After: ra.RetryDelay()}
 	}
 	return batch.RetryDecision{}
 }

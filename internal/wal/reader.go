@@ -96,7 +96,7 @@ func (r *Reader) Next() (uint64, []byte, error) {
 		return 0, nil, err
 	}
 	length, crc := decodeHeader(hdr)
-	end := r.off + recordSize(int(length))
+	end := r.off + recordSize(length)
 	if length > uint32(r.l.opts.MaxRecordBytes) || end > v.size {
 		return 0, nil, ErrCorrupt
 	}
@@ -177,16 +177,20 @@ func (r *Reader) position() error {
 	if i, ok := r.find(r.nextLSN); ok {
 		return r.openAt(i)
 	}
-	// Recovery leaves a gap where it resumed above LSNs that may already have
-	// been handed out. Those numbers name no record, so step over them to the
-	// segment that follows the gap.
+	// Recovery and salvage can leave empty segments ahead of a later one, each
+	// carrying its own gap. Step across consecutive gaps until a segment with
+	// records is reached, rather than stopping at the first empty one.
+	lsn := r.nextLSN
 	for i, v := range r.views {
-		if v.gapBefore(r.nextLSN) && v.count > 0 {
-			r.nextLSN = v.baseLSN
-			return r.openAt(i)
+		if v.gapBefore(lsn) {
+			lsn = v.baseLSN
+			if v.count > 0 {
+				r.nextLSN = lsn
+				return r.openAt(i)
+			}
 		}
 	}
-	if len(r.views) > 0 && r.nextLSN < r.views[0].baseLSN {
+	if len(r.views) > 0 && lsn < r.views[0].baseLSN {
 		return ErrTruncated
 	}
 	return ErrNoData
@@ -242,7 +246,11 @@ func (r *Reader) skipTo(v segView, target uint64) (int64, error) {
 			return 0, err
 		}
 		length, _ := decodeHeader(hdr)
-		off += recordSize(int(length))
+		end := off + recordSize(length)
+		if length > uint32(r.l.opts.MaxRecordBytes) || end > v.size {
+			return 0, ErrCorrupt
+		}
+		off = end
 	}
 	return off, nil
 }

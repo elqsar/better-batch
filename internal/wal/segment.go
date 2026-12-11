@@ -174,7 +174,7 @@ func scanSegment(path string, maxRecordBytes int) (count uint64, good int64, tru
 			// changed, so it is worth reading the payload to find out. A record
 			// that does not fit in the file cannot be real, which is what keeps
 			// a corrupt length from making recovery read anything large.
-			if good+recordSize(int(length)) <= total {
+			if good+recordSize(length) <= total {
 				ok, err := matchesChecksum(r, length, crc)
 				if err != nil {
 					return 0, 0, false, err
@@ -184,9 +184,16 @@ func scanSegment(path string, maxRecordBytes int) (count uint64, good int64, tru
 						ErrRecordTooLarge, path, good, length, maxRecordBytes)
 				}
 			}
-			// The next record boundary is unrecoverable either way: whatever
-			// follows cannot be re-framed. This is indistinguishable from a torn
-			// header, so it stays a truncation rather than an error.
+			// More bytes remain than any single valid record could occupy, so
+			// this cannot be a torn final record: cutting here would silently
+			// discard intact durable records behind it.
+			if total-good > recordSize(uint32(maxRecordBytes)) {
+				return count, good, false, fmt.Errorf("%w: %s: record at offset %d has corrupt length %d with %d bytes remaining",
+					ErrCorrupt, path, good, length, total-good)
+			}
+			// The next record boundary is unrecoverable and the remaining bytes
+			// fit within one record, so this is indistinguishable from a torn
+			// header and stays a truncation rather than an error.
 			return count, good, true, nil
 		}
 		if cap(payload) < int(length) {
@@ -200,14 +207,14 @@ func scanSegment(path string, maxRecordBytes int) (count uint64, good int64, tru
 			return 0, 0, false, err
 		}
 		if checksum(length, payload) != crc {
-			if end := good + recordSize(int(length)); end < total {
+			if end := good + recordSize(length); end < total {
 				return count, good, false, fmt.Errorf("%w: %s: record at offset %d fails its checksum with %d intact bytes after it",
 					ErrCorrupt, path, good, total-end)
 			}
 			return count, good, true, nil
 		}
 		count++
-		good += recordSize(int(length))
+		good += recordSize(length)
 	}
 }
 

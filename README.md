@@ -737,8 +737,10 @@ handler runs on the flusher's goroutine — copy what you keep, and do not block
   `WithMaxRecordBytes` is checksummed before anything is decided: if it verifies, the
   record is real and was written under a larger limit, and `Open` fails rather than
   deleting it. The one blind spot is a length field that is corrupt *and* fails its
-  checksum in the final record's header: the next record boundary is unrecoverable, so it
-  is indistinguishable from a torn header and is truncated.
+  checksum when the remaining bytes in the final segment fit within one `WithMaxRecordBytes`
+  record: the next record boundary is unrecoverable, so it is indistinguishable from a torn
+  header and is truncated. Larger remaining tails fail `Open` with `ErrCorrupt` (or are
+  salvaged under `WithSalvage`).
 - **Salvaging a damaged log.** For a buffer that has to come back without an operator,
   `WithSalvage(f)` turns interior corruption into a bounded loss instead of a failed `Open`.
   The damaged segment is cut back to its last good record, and every segment after it is

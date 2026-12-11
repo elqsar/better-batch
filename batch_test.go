@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2540,4 +2541,380 @@ func TestRaisedCheckpointIsPersistedBeforeTheHeadGoes(t *testing.T) {
 		t.Fatalf("checkpoint = %d after the empty head was deleted, want at least 9", cp)
 	}
 	closeBuf(t, openBuf(t, dir, &recorder{}, opts...))
+}
+
+func TestFlushReturnsPromptlyWhenBufferFails(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	sink := SinkFunc[string](func(context.Context, Batch[string]) error {
+		close(started)
+		<-release
+		return errSink
+	})
+	b := openBuf(t, t.TempDir(), sink, fast(
+		WithOnSinkError(func(SinkFailure) RetryDecision { return RetryDecision{Action: FailBuffer} }),
+	)...)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = b.Close(ctx)
+	}()
+
+	if err := b.Write(context.Background(), "x"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	flushErr := make(chan error, 1)
+	go func() { flushErr <- b.Flush(context.Background()) }()
+	time.Sleep(20 * time.Millisecond) // let Flush park on progress
+	close(release)
+
+	select {
+	case err := <-flushErr:
+		if !errors.Is(err, errSink) {
+			t.Fatalf("Flush = %v, want error wrapping errSink", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush hung after the buffer failed")
+	}
+}
+
+func TestFlushReturnsErrClosedWhenCloseAborts(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	sink := SinkFunc[string](func(context.Context, Batch[string]) error {
+		close(started)
+		<-release
+		return errSink
+	})
+	b := openBuf(t, t.TempDir(), sink, fast()...)
+
+	if err := b.Write(context.Background(), "x"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	flushErr := make(chan error, 1)
+	go func() { flushErr <- b.Flush(context.Background()) }()
+	time.Sleep(20 * time.Millisecond)
+
+	closeDone := make(chan error, 1)
+	go func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		closeDone <- b.Close(cctx)
+	}()
+	time.Sleep(80 * time.Millisecond) // let Close time out and close abort
+	close(release)
+	<-closeDone
+
+	select {
+	case err := <-flushErr:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("Flush = %v, want ErrClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush hung after Close aborted delivery")
+	}
+}
+
+func TestDropOldestShedsBufferedPartialBatchImmediately(t *testing.T) {
+	sink := &recorder{}
+	b := openBuf(t, t.TempDir(), sink, fast(
+		WithCapacity(10, 0),
+		// Batch trigger larger than capacity and a long flush interval: the
+		// first 10 records sit in the flusher's partial batch buffer.
+		WithFlush(100, 0, time.Hour),
+		WithOnFull(DropOldest()),
+	)...)
+	defer closeBuf(t, b)
+
+	ctx := context.Background()
+	for i := range 10 {
+		if err := b.Write(ctx, fmt.Sprintf("e%d", i)); err != nil {
+			t.Fatalf("Write %d: %v", i, err)
+		}
+	}
+	// Let the flusher read all 10 into its local partial batch.
+	time.Sleep(30 * time.Millisecond)
+
+	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := b.Write(wctx, "fresh"); err != nil {
+		t.Fatalf("Write 11 under DropOldest stalled on buffered partial batch: %v", err)
+	}
+	if b.Stats().Dropped == 0 {
+		t.Fatal("Stats.Dropped = 0; expected buffered partial batch to be shed")
+	}
+}
+
+func TestFailBufferStopsExtraDispatchAndDoesNotHangClose(t *testing.T) {
+	t.Run("no extra dispatch after failure", func(t *testing.T) {
+		var calls atomic.Int32
+		gate := make(chan struct{})
+		sink := SinkFunc[string](func(context.Context, Batch[string]) error {
+			if calls.Add(1) == 1 {
+				<-gate
+			}
+			return errSink
+		})
+		b := openBuf(t, t.TempDir(), sink, fast(
+			WithFlush(1, 0, time.Hour),
+			WithMaxInFlight(1),
+			WithOnSinkError(func(SinkFailure) RetryDecision { return RetryDecision{Action: FailBuffer} }),
+		)...)
+
+		if err := b.Write(context.Background(), "one"); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Write(context.Background(), "two"); err != nil {
+			t.Fatal(err)
+		}
+		// Give flusher time to pick up "two" and park on b.sem behind "one".
+		waitFor(t, 5*time.Second, func() bool { return calls.Load() == 1 })
+		time.Sleep(20 * time.Millisecond)
+		close(gate)
+
+		waitFor(t, 5*time.Second, func() bool { return b.Stats().Err != nil })
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- b.Close(context.Background()) }()
+		select {
+		case <-closeDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close hung after FailBuffer")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("sink was called %d times, want 1: a queued batch was dispatched after FailBuffer", got)
+		}
+	})
+
+	t.Run("Close does not hang on sibling retrying delivery", func(t *testing.T) {
+		var first, second atomic.Bool
+		errFatal := errors.New("bad credentials")
+		sink := SinkFunc[string](func(_ context.Context, b Batch[string]) error {
+			if b.ID == 1 {
+				first.Store(true)
+				return errSink // retryable forever
+			}
+			second.Store(true)
+			return errFatal // triggers FailBuffer
+		})
+		b := openBuf(t, t.TempDir(), sink, fast(
+			WithFlush(1, 0, time.Hour),
+			WithMaxInFlight(2),
+			WithRetry(Backoff{Initial: time.Hour, Jitter: 0}, 0),
+			WithOnSinkError(func(f SinkFailure) RetryDecision {
+				if errors.Is(f.Err, errFatal) {
+					return RetryDecision{Action: FailBuffer}
+				}
+				return RetryDecision{}
+			}),
+		)...)
+
+		if err := b.Write(context.Background(), "retryable"); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Write(context.Background(), "fatal"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 5*time.Second, func() bool { return first.Load() && second.Load() && b.Stats().Err != nil })
+
+		closed := make(chan error, 1)
+		go func() { closed <- b.Close(context.Background()) }()
+		select {
+		case err := <-closed:
+			if !errors.Is(err, errFatal) {
+				t.Fatalf("Close = %v, want error wrapping errFatal", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close(context.Background()) deadlocked on a sibling delivery retrying after FailBuffer")
+		}
+	})
+}
+
+func TestConcurrentReserveDoesNotSpuriouslyReject(t *testing.T) {
+	sink := &recorder{}
+	sink.failAll.Store(true)
+	b := openBuf(t, t.TempDir(), sink, fast(
+		WithCapacity(10, 0),
+		WithOnFull(Reject()),
+		WithRetry(Backoff{Initial: time.Second, Jitter: 0}, 0),
+	)...)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		_ = b.Close(ctx)
+	}()
+
+	ctx := context.Background()
+	for i := range 5 {
+		if err := b.Write(ctx, fmt.Sprintf("init-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Hammer the buffer with batches of 6 (which never fit in the 5 free slots)
+	// while admitting 5 single-record writes that must all succeed.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	six := []string{"a", "b", "c", "d", "e", "f"}
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = b.WriteBatch(ctx, six...)
+					if p := b.Stats().PendingRecords; p > 10 {
+						t.Errorf("PendingRecords = %d, exceeded capacity 10", p)
+					}
+				}
+			}
+		})
+	}
+	for i := range 5 {
+		if err := b.Write(ctx, fmt.Sprintf("fit-%d", i)); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("single write %d spuriously failed with %v while space was available", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestBackoffRespectsMaxOnFirstAttemptAndValidates(t *testing.T) {
+	bo := Backoff{Max: 50 * time.Millisecond, Jitter: 0}.withDefaults()
+	if got := bo.delay(1); got != 50*time.Millisecond {
+		t.Fatalf("Backoff{Max: 50ms}.delay(1) = %v, want 50ms", got)
+	}
+	if got := (Backoff{Initial: time.Hour, Jitter: 0}).withDefaults().delay(1); got != time.Hour {
+		t.Fatalf("Backoff{Initial: 1h}.delay(1) = %v, want 1h", got)
+	}
+	if got := (Backoff{Initial: 5 * time.Second, Max: time.Second, Jitter: 0}).withDefaults().delay(1); got != time.Second {
+		t.Fatalf("Backoff{Initial: 5s, Max: 1s}.delay(1) = %v, want 1s", got)
+	}
+
+	for _, tc := range []struct {
+		name string
+		opt  Option
+	}{
+		{"negative initial", WithRetry(Backoff{Initial: -time.Millisecond}, 1)},
+		{"negative max", WithRetry(Backoff{Max: -time.Millisecond}, 1)},
+		{"negative factor", WithRetry(Backoff{Factor: -1}, 1)},
+		{"negative jitter", WithRetry(Backoff{Jitter: -0.1}, 1)},
+		{"jitter above 1", WithRetry(Backoff{Jitter: 1.5}, 1)},
+		{"dlq negative initial", WithDeadLetterRetry(Backoff{Initial: -time.Millisecond}, 1)},
+		{"dlq jitter above 1", WithDeadLetterRetry(Backoff{Jitter: 2}, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Open[string](filepath.Join(t.TempDir(), "buf"), &recorder{}, stringCodec{}, tc.opt); !errors.Is(err, ErrInvalidOption) {
+				t.Fatalf("Open = %v, want ErrInvalidOption", err)
+			}
+		})
+	}
+}
+
+func TestPublicSentinelsErrCorruptAndErrTooLarge(t *testing.T) {
+	dir := t.TempDir()
+	b := openBuf(t, dir, &recorder{}, fast(WithMaxRecordBytes(32))...)
+	err := b.Write(context.Background(), strings.Repeat("x", 64))
+	if !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Write above MaxRecordBytes = %v, want ErrTooLarge", err)
+	}
+	if err := b.Write(context.Background(), strings.Repeat("y", 20)); err != nil {
+		t.Fatal(err)
+	}
+	closeBuf(t, b)
+
+	// Lowering MaxRecordBytes below an existing record must surface ErrTooLarge.
+	if _, err := Open[string](dir, &recorder{}, stringCodec{}, fast(WithMaxRecordBytes(8))...); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Open with lowered MaxRecordBytes = %v, want ErrTooLarge", err)
+	}
+
+	// Missing head segment must surface public ErrCorrupt.
+	dir2 := t.TempDir()
+	down := &recorder{}
+	down.failAll.Store(true)
+	b2 := openBuf(t, dir2, down, fast(WithSegmentBytes(1))...)
+	for _, s := range []string{"a", "b"} {
+		if err := b2.Write(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_ = b2.Close(cctx)
+	segs, _ := filepath.Glob(filepath.Join(dir2, "*.log"))
+	slices.Sort(segs)
+	if err := os.Remove(segs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open[string](dir2, &recorder{}, stringCodec{}, fast()...); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Open with missing head segment = %v, want batch.ErrCorrupt", err)
+	}
+}
+
+func TestBufferRecoversAcrossConsecutiveEmptyGapSegments(t *testing.T) {
+	dir := t.TempDir()
+	reserve := func(lsn uint64) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "RESERVED"), fmt.Appendf(nil, "%d\n", lsn), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Write records that do not flush before shutdown (checkpoint remains 0).
+	down := &recorder{}
+	down.failAll.Store(true)
+	b := openBuf(t, dir, down, fast()...)
+	for _, s := range []string{"a", "b", "c"} {
+		if err := b.Write(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	_ = b.Close(cctx)
+
+	// Two consecutive crash gaps leave an empty middle segment ahead of the active segment.
+	reserve(100)
+	b2 := openBuf(t, dir, down, fast()...)
+	cctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel2()
+	_ = b2.Close(cctx2)
+	reserve(200)
+
+	up := &recorder{}
+	b3 := openBuf(t, dir, up, fast()...)
+	defer closeBuf(t, b3)
+	// Wait for the old records to drain and truncate Seg1, then write into Seg3.
+	fctx, fcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer fcancel()
+	if err := b3.Flush(fctx); err != nil {
+		t.Fatalf("Flush old records: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond) // let checkpointer truncate Seg1
+	if err := b3.Write(context.Background(), "after-gaps"); err != nil {
+		t.Fatalf("Write after gaps: %v", err)
+	}
+	if err := b3.Flush(fctx); err != nil {
+		t.Fatalf("Flush after gaps: %v", err)
+	}
+	if got, want := up.seen(), []string{"a", "b", "c", "after-gaps"}; !slices.Equal(got, want) {
+		t.Fatalf("sink saw %q, want %q", got, want)
+	}
+}
+
+func TestRetryAfterDelayExtractor(t *testing.T) {
+	wrapped := fmt.Errorf("outer: %w", RetryAfter(3*time.Second, errSink))
+	d, ok := RetryAfterDelay(wrapped)
+	if !ok || d != 3*time.Second {
+		t.Fatalf("RetryAfterDelay = (%v, %v), want (3s, true)", d, ok)
+	}
+	if d, ok := RetryAfterDelay(errSink); ok || d != 0 {
+		t.Fatalf("RetryAfterDelay(plain) = (%v, %v), want (0, false)", d, ok)
+	}
 }

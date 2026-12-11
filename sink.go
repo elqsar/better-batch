@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -237,6 +238,16 @@ func (e *retryAfterError) Error() string {
 }
 
 func (e *retryAfterError) Unwrap() error { return e.err }
+
+// RetryAfterDelay returns the delay wrapped by [RetryAfter], if err carries
+// one. A [WithOnSinkError] handler can use it to honour or cap a sink's
+// requested retry delay when classifying errors alongside other sinks.
+func RetryAfterDelay(err error) (time.Duration, bool) {
+	if ra, ok := errors.AsType[*retryAfterError](err); ok {
+		return ra.d, true
+	}
+	return 0, false
+}
 
 // RetryDelay reports the delay the sink asked for.
 func (e *retryAfterError) RetryDelay() time.Duration { return e.d }

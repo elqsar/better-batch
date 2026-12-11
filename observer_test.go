@@ -677,3 +677,51 @@ func TestInDispatcherIdentifiesTheHookGoroutine(t *testing.T) {
 		t.Fatal("inDispatcher is false inside a hook")
 	}
 }
+
+// A hook on Buffer A's dispatcher calling Buffer B's Close must not mistake
+// Buffer A's dispatcher for Buffer B's: Buffer B's Close still drains its own
+// dispatcher when it is not the goroutine running Buffer B's hooks.
+func TestCrossBufferAsyncHookCloseDrainsTargetDispatcher(t *testing.T) {
+	var bDrained atomic.Bool
+	b := openBuf(t, t.TempDir(), &recorder{}, fast(
+		WithCheckpointInterval(time.Hour), // only Close's final persist fires OnCheckpoint
+		WithAsyncObserver(Observer{
+			OnCheckpoint: func(uint64) {
+				time.Sleep(30 * time.Millisecond)
+				bDrained.Store(true)
+			},
+		}, 64),
+	)...)
+	if err := b.Write(context.Background(), "x"); err != nil {
+		t.Fatal(err)
+	}
+	fctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := b.Flush(fctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var once sync.Once
+	closedB := make(chan bool, 1)
+	a := openBuf(t, t.TempDir(), &recorder{}, fast(WithAsyncObserver(Observer{
+		OnWrite: func(int, int) {
+			once.Do(func() {
+				_ = b.Close(context.Background())
+				closedB <- bDrained.Load()
+			})
+		},
+	}, 64))...)
+	defer closeBuf(t, a)
+
+	if err := a.Write(context.Background(), "trigger"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case drained := <-closedB:
+		if !drained {
+			t.Fatal("b.Close returned from Buffer A's dispatcher before Buffer B's own dispatcher drained")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Buffer A's hook never ran")
+	}
+}

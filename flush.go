@@ -108,7 +108,7 @@ func (b *Buffer[T]) flusher(from uint64) {
 				break
 			}
 			if err != nil {
-				b.fail(fmt.Errorf("batch: read log: %w", err))
+				b.fail(fmt.Errorf("batch: read log: %w", wrapWALError(err)))
 				return
 			}
 			size := int64(len(payload))
@@ -192,6 +192,19 @@ func (b *Buffer[T]) flusher(from uint64) {
 			return
 		}
 
+		// DropOldest may have raised the floor past records sitting in the
+		// flusher's partial batch. Abandon them directly rather than waiting
+		// out flushInterval or taking a delivery slot only for deliver to drop
+		// them.
+		if len(records) > 0 && id < b.floor.Load() {
+			b.dropped(len(records), ReasonPolicy)
+			b.complete(rangeFrom, rangeTo, int64(len(records))+skipCount, nbytes+skipBytes)
+			records, nbytes, expired, cut = records[:0], 0, false, false
+			rangeFrom = rangeTo + 1
+			skipCount, skipBytes = 0, 0
+			continue
+		}
+
 		// Flush wants everything out now; treat the interval as elapsed rather
 		// than leaving a partial batch to wait out the ticker.
 		if b.forceFlush.Swap(false) {
@@ -237,6 +250,8 @@ func (b *Buffer[T]) flusher(from uint64) {
 			expired = true
 		case <-b.drainNow:
 			draining = true
+		case <-b.failed:
+			return
 		case <-b.abort:
 			// Close gave up waiting and is about to close the log, so the
 			// flusher must stop touching it.
@@ -255,8 +270,16 @@ func (b *Buffer[T]) dispatch(p pending[T]) bool {
 
 	select {
 	case b.sem <- struct{}{}:
+	case <-b.failed:
+		return false // buffer failed; leave the range unacknowledged for replay
 	case <-b.abort:
 		return false // leave the range unacknowledged; it replays on the next open
+	}
+	// A failing delivery may have released its slot right after calling fail;
+	// do not launch another delivery against a buffer that has already failed.
+	if b.err() != nil {
+		<-b.sem
+		return false
 	}
 	b.deliveries.Go(func() {
 		defer func() { <-b.sem }()
@@ -273,7 +296,9 @@ func (b *Buffer[T]) deliver(batch Batch[T], p pending[T]) {
 	failing := false
 	defer func() {
 		if failing {
-			b.failingBatches.Add(-1)
+			b.failMu.Lock()
+			b.failingBatches--
+			b.failMu.Unlock()
 		}
 	}()
 
@@ -322,27 +347,29 @@ func (b *Buffer[T]) deliver(batch Batch[T], p pending[T]) {
 			Err:      err,
 		})
 		if err == nil {
-			// Leave the failing set before testing it, so a batch that recovers
-			// on its own does not read itself as a reason to stay armed.
+			// Leave the failing set and reset sinkFailures atomically relative
+			// to concurrent failing deliveries, so a healthy batch's success
+			// cannot erase a failure another batch just recorded.
+			b.failMu.Lock()
 			if failing {
-				b.failingBatches.Add(-1)
+				b.failingBatches--
 				failing = false
 			}
-			// The run ends only once nothing else is still failing. Under
-			// MaxInFlight above 1 this batch's success says nothing about a
-			// different one that the sink is still refusing.
-			if b.failingBatches.Load() == 0 {
+			if b.failingBatches == 0 {
 				b.sinkFailures.Store(0)
 			}
+			b.failMu.Unlock()
 			b.counters.flushed.Add(uint64(p.count))
 			b.completeRange(p)
 			return
 		}
-		b.sinkFailures.Add(1)
+		b.failMu.Lock()
 		if !failing {
 			failing = true
-			b.failingBatches.Add(1)
+			b.failingBatches++
 		}
+		b.sinkFailures.Add(1)
+		b.failMu.Unlock()
 		b.counters.retries.Add(1)
 
 		if b.aborting() {
@@ -405,12 +432,11 @@ func (b *Buffer[T]) classify(f SinkFailure) RetryDecision {
 		}
 		return d
 	}
-	var ra *retryAfterError
-	switch {
-	case errors.Is(f.Err, ErrPermanent):
+	if errors.Is(f.Err, ErrPermanent) {
 		return RetryDecision{Action: DeadLetterBatch}
-	case errors.As(f.Err, &ra):
-		return RetryDecision{After: ra.RetryDelay()}
+	}
+	if d, ok := RetryAfterDelay(f.Err); ok {
+		return RetryDecision{After: d}
 	}
 	return RetryDecision{}
 }
@@ -437,6 +463,9 @@ func (b *Buffer[T]) retryDelay(d RetryDecision, bo Backoff, attempt int) time.Du
 // check can give it back. Waiting out a retry delay first would leave a policy
 // that exists never to block blocking for as long as the backoff has grown.
 func (b *Buffer[T]) awaitRetry(p pending[T], delay time.Duration) bool {
+	if b.err() != nil {
+		return false
+	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	for {
@@ -450,6 +479,8 @@ func (b *Buffer[T]) awaitRetry(p pending[T], delay time.Duration) bool {
 		case <-timer.C:
 			return true
 		case <-shed:
+		case <-b.failed:
+			return false
 		case <-b.abort:
 			return false
 		}
@@ -700,10 +731,17 @@ func (b *Buffer[T]) Flush(ctx context.Context) error {
 		if err := b.err(); err != nil {
 			return err
 		}
+		if b.aborting() {
+			return ErrClosed
+		}
 		b.forceFlush.Store(true)
 		b.nudge()
 		select {
 		case <-waiting:
+		case <-b.failed:
+			return b.err()
+		case <-b.abort:
+			return cmp.Or(b.err(), ErrClosed)
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -720,6 +758,10 @@ func (b *Buffer[T]) Flush(ctx context.Context) error {
 // Called from a WithAsyncObserver hook, Close does not wait for the hooks queued
 // behind that one: they run on the goroutine making the call, after it returns.
 func (b *Buffer[T]) Close(ctx context.Context) error {
+	var obsSeq uint64
+	if b.obs != nil {
+		obsSeq = b.obs.seq.Load()
+	}
 	closer := false
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
@@ -790,7 +832,7 @@ func (b *Buffer[T]) Close(ctx context.Context) error {
 	// goroutine and some metrics, while closing the log out from under the
 	// flusher would cost records. A hook wedged here does not fail the Close
 	// either — everything is already durable by now.
-	if closer && b.obs != nil && !inDispatcher() {
+	if closer && b.obs != nil && !b.obs.onGoroutine(obsSeq) {
 		select {
 		case <-b.obs.done:
 		case <-ctx.Done():
@@ -837,7 +879,7 @@ type Stats struct {
 
 // Stats returns a snapshot of the buffer's counters.
 func (b *Buffer[T]) Stats() Stats {
-	age := b.ages.oldest(time.Now().UnixNano())
+	age := b.ages.oldest(b.now())
 	return Stats{
 		Written:         b.counters.written.Load(),
 		Flushed:         b.counters.flushed.Load(),
@@ -879,12 +921,16 @@ func (b *Buffer[T]) retryableErr() error {
 	return nil
 }
 
-// fail records an unrecoverable error. The signal is what wakes writers parked
-// on the capacity gate: a failed buffer never drains, so the space they are
-// waiting for is never coming, and admit has to tell them so.
+// fail records an unrecoverable error and wakes every waiter: writers parked on
+// the capacity or disk-full gates, callers parked in Flush, the flusher, and
+// deliveries waiting in retry backoff.
 func (b *Buffer[T]) fail(err error) {
-	b.fatalErr.CompareAndSwap(nil, &err)
+	if b.fatalErr.CompareAndSwap(nil, &err) {
+		close(b.failed)
+	}
 	b.space.signal()
+	b.progress.signal()
+	b.nudge()
 }
 
 func (b *Buffer[T]) err() error {

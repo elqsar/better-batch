@@ -2,7 +2,7 @@ package batch
 
 import (
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -188,7 +188,7 @@ func (a *ageTracker) oldest(now int64) time.Duration {
 	if len(a.marks) == 0 {
 		return 0
 	}
-	return time.Duration(now - a.marks[0].at)
+	return max(time.Duration(now-a.marks[0].at), 0)
 }
 
 // Backoff describes the delay between flush attempts.
@@ -202,9 +202,12 @@ type Backoff struct {
 func (b Backoff) withDefaults() Backoff {
 	if b.Initial <= 0 {
 		b.Initial = 100 * time.Millisecond
+		if b.Max > 0 && b.Initial > b.Max {
+			b.Initial = b.Max
+		}
 	}
 	if b.Max <= 0 {
-		b.Max = 30 * time.Second
+		b.Max = max(30*time.Second, b.Initial)
 	}
 	if b.Factor <= 1 {
 		b.Factor = 2
@@ -217,7 +220,7 @@ func (b Backoff) withDefaults() Backoff {
 
 // delay returns how long to wait before the given attempt (1 = the first retry).
 func (b Backoff) delay(attempt int) time.Duration {
-	d := float64(b.Initial)
+	d := min(float64(b.Initial), float64(b.Max))
 	for range attempt - 1 {
 		d *= b.Factor
 		if d >= float64(b.Max) {

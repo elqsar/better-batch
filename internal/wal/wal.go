@@ -157,9 +157,10 @@ type Log struct {
 	opts Options
 	lock *os.File
 
-	mu     sync.Mutex
-	segs   []*segment
-	active *segment
+	mu      sync.Mutex
+	truncMu sync.Mutex // serialises Truncate file removals against l.segs updates
+	segs    []*segment
+	active  *segment
 
 	nextLSN  uint64 // LSN the next appended record will get
 	firstLSN uint64 // lowest LSN still on disk
@@ -286,8 +287,8 @@ func (l *Log) recover() error {
 		if i > 0 {
 			prev := l.segs[i-1]
 			if prev.lastLSN() != s.prevEnd {
-				return fmt.Errorf("wal: segment chain broken: %s ends at LSN %d but %s expects to follow %d",
-					prev.path, prev.lastLSN(), path, s.prevEnd)
+				return fmt.Errorf("%w: segment chain broken: %s ends at LSN %d but %s expects to follow %d",
+					ErrCorrupt, prev.path, prev.lastLSN(), path, s.prevEnd)
 			}
 		}
 		l.segs = append(l.segs, s)
@@ -712,6 +713,9 @@ func (l *Log) writeBatch(buf []byte, first, n uint64) error {
 // Truncate deletes every segment whose records are all below upto. The active
 // segment is never deleted, so the log always keeps at least one segment.
 func (l *Log) Truncate(upto uint64) error {
+	l.truncMu.Lock()
+	defer l.truncMu.Unlock()
+
 	l.mu.Lock()
 	drop := 0
 	for i := 0; i < len(l.segs)-1; i++ {
@@ -720,7 +724,7 @@ func (l *Log) Truncate(upto uint64) error {
 		}
 		drop++
 	}
-	doomed := l.segs[:drop]
+	doomed := slices.Clone(l.segs[:drop])
 	l.mu.Unlock()
 
 	if len(doomed) == 0 {
@@ -740,7 +744,9 @@ func (l *Log) Truncate(upto uint64) error {
 	}
 
 	l.mu.Lock()
-	l.segs = l.segs[removed:]
+	n := copy(l.segs, l.segs[removed:])
+	clear(l.segs[n:])
+	l.segs = l.segs[:n]
 	if len(l.segs) > 0 {
 		l.firstLSN = l.segs[0].baseLSN
 	}

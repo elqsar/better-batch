@@ -30,6 +30,12 @@ func (l *Log) writeReserved(lsn uint64) error {
 	if err != nil {
 		return err
 	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.Remove(tmp)
+		}
+	}()
 	write := f.Write
 	if l.opts.WriteFunc != nil {
 		write = func(b []byte) (int, error) { return l.opts.WriteFunc(f, b) }
@@ -48,6 +54,7 @@ func (l *Log) writeReserved(lsn uint64) error {
 	if err := os.Rename(tmp, filepath.Join(dir, reservedName)); err != nil {
 		return err
 	}
+	cleanup = false
 	return syncDir(dir)
 }
 

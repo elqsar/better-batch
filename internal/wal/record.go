@@ -59,7 +59,9 @@ func appendRecord(dst, payload []byte) []byte {
 }
 
 // recordSize is the on-disk size of a record with the given payload length.
-func recordSize(payloadLen int) int64 { return int64(headerSize + payloadLen) }
+// Taking uint32 avoids signed int overflow on 32-bit platforms for corrupt
+// headers with lengths above 2 GiB.
+func recordSize(payloadLen uint32) int64 { return headerSize + int64(payloadLen) }
 
 // decodeHeader splits a raw header into the payload length and CRC.
 func decodeHeader(hdr []byte) (length uint32, crc uint32) {
