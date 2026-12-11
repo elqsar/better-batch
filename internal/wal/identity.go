@@ -55,6 +55,12 @@ func writeIdentity(dir, id string) error {
 	if err != nil {
 		return err
 	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.Remove(tmp)
+		}
+	}()
 	if _, err := fmt.Fprintf(f, "%s\n", id); err != nil {
 		f.Close()
 		return err
@@ -69,5 +75,6 @@ func writeIdentity(dir, id string) error {
 	if err := os.Rename(tmp, filepath.Join(dir, identityName)); err != nil {
 		return err
 	}
+	cleanup = false
 	return syncDir(dir)
 }

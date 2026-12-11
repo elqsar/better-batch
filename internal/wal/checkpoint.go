@@ -23,6 +23,12 @@ func WriteCheckpoint(dir string, lsn uint64) error {
 	if err != nil {
 		return err
 	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.Remove(tmp)
+		}
+	}()
 	if _, err := fmt.Fprintf(f, "%d\n", lsn); err != nil {
 		f.Close()
 		return err
@@ -37,6 +43,7 @@ func WriteCheckpoint(dir string, lsn uint64) error {
 	if err := os.Rename(tmp, filepath.Join(dir, checkpointName)); err != nil {
 		return err
 	}
+	cleanup = false
 	return syncDir(dir)
 }
 

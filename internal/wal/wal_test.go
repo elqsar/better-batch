@@ -1179,3 +1179,239 @@ func TestCreatedFilesAreOwnerOnly(t *testing.T) {
 		t.Fatalf("found %d segments, want rotation to have created several", segments)
 	}
 }
+
+// Two consecutive crashes (or salvages) can leave an empty segment with its own
+// gap ahead of a later populated segment. The reader must step across every
+// empty gap segment rather than stalling at the first one or reporting
+// ErrTruncated once the segment before the gap is deleted.
+func TestReaderStepsAcrossConsecutiveEmptyGapSegments(t *testing.T) {
+	dir := t.TempDir()
+	reserve := func(lsn uint64) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, reservedName), fmt.Appendf(nil, "%d\n", lsn), fileMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	l, err := Open(dir, Options{SyncMode: SyncAlways})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5 {
+		if _, err := l.Append(context.Background(), payload(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// First crash gap: creates empty segment [101, prevEnd=5].
+	reserve(100)
+	l2, err := Open(dir, Options{SyncMode: SyncAlways})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second crash gap before anything landed in [101]: creates [201, prevEnd=100].
+	reserve(200)
+	l3 := open(t, dir, Options{SyncMode: SyncAlways})
+	last, err := l3.Append(context.Background(), payload(99))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last != 201 {
+		t.Fatalf("appended LSN = %d, want 201", last)
+	}
+
+	// Reader starting at 1 must read 1..5 and then cross the empty gap segment to 201.
+	r, err := l3.NewReader(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for i := range 5 {
+		lsn, _, err := r.Next()
+		if err != nil || lsn != uint64(i+1) {
+			t.Fatalf("record %d: got (%d, %v), want (%d, nil)", i, lsn, err, i+1)
+		}
+	}
+	// Truncate Seg1 away while r is sitting at LSN 6 (the start of the first gap).
+	if err := l3.Truncate(6); err != nil {
+		t.Fatal(err)
+	}
+	lsn, p, err := r.Next()
+	if err != nil {
+		t.Fatalf("Next after truncating segment before consecutive gaps: %v", err)
+	}
+	if lsn != 201 || !bytes.Equal(p, payload(99)) {
+		t.Fatalf("got (%d, %q), want (201, %q)", lsn, p, payload(99))
+	}
+}
+
+// A corrupt length field above MaxRecordBytes in the last segment with more
+// than a record's worth of bytes after it is interior damage, not a torn final
+// header, so Open must refuse it with ErrCorrupt (and Salvage must cut it).
+func TestCorruptLengthBeyondMaxRecordBytesIsRejectedNotTruncated(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{SyncMode: SyncAlways, MaxRecordBytes: 64}
+	l, err := Open(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		if _, err := l.Append(context.Background(), payload(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	segs, _ := filepath.Glob(filepath.Join(dir, "*"+segmentSuffix))
+	if len(segs) != 1 {
+		t.Fatalf("got %d segments, want 1", len(segs))
+	}
+	f, err := os.OpenFile(segs[0], os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Flip the high byte of record 0's length so it far exceeds MaxRecordBytes.
+	if _, err := f.WriteAt([]byte{0x10}, 3); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	if _, err := Open(dir, opts); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Open without Salvage = %v, want ErrCorrupt", err)
+	}
+
+	var salvaged int
+	opts.Salvage = func(s Salvage) {
+		salvaged++
+		if s.Offset != 0 || !errors.Is(s.Cause, ErrCorrupt) {
+			t.Errorf("unexpected salvage report: %+v", s)
+		}
+	}
+	l2 := open(t, dir, opts)
+	if salvaged != 1 {
+		t.Fatalf("Salvage called %d times, want 1", salvaged)
+	}
+	if got := l2.DurableLSN(); got != 0 {
+		t.Fatalf("DurableLSN = %d after salvaging at offset 0, want 0", got)
+	}
+}
+
+func TestConcurrentTruncateIsSafe(t *testing.T) {
+	dir := t.TempDir()
+	l := open(t, dir, Options{SyncMode: SyncNever, MaxSegmentBytes: 64, CommitBytes: 1})
+	const total = 100
+	for i := range total {
+		if _, err := l.Append(context.Background(), payload(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for upto := uint64(1); upto <= 60; upto += 5 {
+				if err := l.Truncate(upto); err != nil {
+					t.Errorf("Truncate(%d): %v", upto, err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	lsns, payloads := readAll(t, l, 60)
+	if len(lsns) != total-59 {
+		t.Fatalf("read %d records from 60, want %d", len(lsns), total-59)
+	}
+	for i, lsn := range lsns {
+		wantLSN := uint64(60 + i)
+		if lsn != wantLSN || !bytes.Equal(payloads[i], payload(int(wantLSN-1))) {
+			t.Fatalf("record %d = (%d, %q), want (%d, %q)", i, lsn, payloads[i], wantLSN, payload(int(wantLSN-1)))
+		}
+	}
+}
+
+func TestReaderSkipToDetectsCorruptHeader(t *testing.T) {
+	dir := t.TempDir()
+	l := open(t, dir, Options{SyncMode: SyncAlways, MaxRecordBytes: 64})
+	for i := range 5 {
+		if _, err := l.Append(context.Background(), payload(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Corrupt record 0's length after the log is already open.
+	segs, _ := filepath.Glob(filepath.Join(dir, "*"+segmentSuffix))
+	f, err := os.OpenFile(segs[0], os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{0xff}, 3); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	r, err := l.NewReader(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, _, err := r.Next(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Next with corrupt skipped header = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestBrokenSegmentChainWrapsErrCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	l, err := Open(dir, Options{SyncMode: SyncNever, MaxSegmentBytes: 64, CommitBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 30 {
+		if _, err := l.Append(context.Background(), payload(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.Close()
+
+	segs, _ := filepath.Glob(filepath.Join(dir, "*"+segmentSuffix))
+	sort.Strings(segs)
+	if len(segs) < 3 {
+		t.Fatalf("need at least 3 segments, got %d", len(segs))
+	}
+	if err := os.Remove(segs[1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, Options{}); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Open with missing middle segment = %v, want ErrCorrupt", err)
+	}
+}
+
+func TestWriteReservedCleansUpTmpOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	l := open(t, dir, Options{
+		SyncMode: SyncAlways,
+		WriteFunc: func(f *os.File, b []byte) (int, error) {
+			if filepath.Base(f.Name()) == reservedName+".tmp" {
+				return 0, errors.New("injected write error")
+			}
+			return f.Write(b)
+		},
+	})
+	if _, err := l.Append(context.Background(), []byte("x")); err == nil {
+		t.Fatal("Append succeeded despite reservation write error")
+	}
+	if _, err := os.Stat(filepath.Join(dir, reservedName+".tmp")); !os.IsNotExist(err) {
+		t.Fatalf("RESERVED.tmp was left behind after a failed write: %v", err)
+	}
+}
