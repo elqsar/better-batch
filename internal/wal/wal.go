@@ -341,6 +341,10 @@ func (l *Log) recover() error {
 	return nil
 }
 
+// MaxRecordBytes includes the default applied by Open, so a caller can reject
+// an impossible write before reserving space or evicting other records.
+func (l *Log) MaxRecordBytes() int { return l.opts.MaxRecordBytes }
+
 // Append stages a record and returns once it is durable, along with its LSN.
 //
 // If ctx is cancelled while waiting for the commit round, Append returns

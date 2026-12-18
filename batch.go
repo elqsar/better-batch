@@ -165,12 +165,11 @@ type Buffer[T any] struct {
 	cpStop     chan struct{}
 	cpDone     chan struct{}
 
-	// deliverCtx is cancelled when Close gives up waiting, so a sink that
-	// honours its context stops instead of hanging the shutdown.
+	// deliverCtx is cancelled on fatal failure or when Close gives up waiting.
 	deliverCtx    context.Context
 	deliverCancel context.CancelFunc
 
-	// closingCtx is cancelled when Close begins. It is what reaches a Policy
+	// closingCtx is cancelled on failure or when Close begins. It reaches a Policy
 	// waiting on its ctx: Close waits for every writer, so a policy parked on
 	// the writer's own ctx alone would hold the shutdown past its deadline.
 	closingCtx    context.Context
@@ -257,11 +256,11 @@ func Open[T any](dir string, sink Sink[T], codec Codec[T], opts ...Option) (*Buf
 	if first := log.FirstLSN(); first > 0 {
 		checkpoint = max(checkpoint, first-1)
 	}
-	// Raising the mark lets the truncate below delete an empty head segment, and
-	// the check above relies on no segment going before a checkpoint that covers
-	// it. Raising it is safe to keep: the stretch up to the head's link is at or
-	// below the old mark, and the rest is a gap that never held a record.
-	if checkpoint > persisted {
+	// Persist a correction in either direction. A raised mark must cover any
+	// empty head segment Truncate removes below. If only CHECKPOINT survived
+	// and numbering restarted, leaving the old higher mark on disk would
+	// skip new, unacknowledged records on the next Open.
+	if checkpoint != persisted {
 		if err := wal.WriteCheckpoint(dir, checkpoint); err != nil {
 			log.Close()
 			return nil, err
@@ -393,10 +392,14 @@ func (b *Buffer[T]) WriteBatch(ctx context.Context, vs ...T) error {
 	var enc []byte
 	ends := make([]int, len(vs))
 	for i, v := range vs {
+		start := len(enc)
 		var err error
 		enc, err = b.codec.Encode(enc, v)
 		if err != nil {
 			return fmt.Errorf("batch: encode record %d: %w", i, err)
+		}
+		if len(enc)-start > b.log.MaxRecordBytes() {
+			return wrapWALError(wal.ErrRecordTooLarge)
 		}
 		ends[i] = len(enc)
 	}
@@ -694,6 +697,9 @@ func (b *Buffer[T]) admit(ctx context.Context, pc *policyCtx, n, size int64, beg
 func (b *Buffer[T]) decide(ctx context.Context, pc *policyCtx, st State) (Decision, error) {
 	decision := b.cfg.policy.OnFull(pc.get(ctx, b.closingCtx), st)
 	b.observeBackpressure(st, decision)
+	if err := b.failure(); err != nil {
+		return decision, err
+	}
 	select {
 	case <-b.closing:
 		return decision, ErrClosed
@@ -733,6 +739,10 @@ func (p *policyCtx) release() {
 // been handed to the sink as a unit — so under a failing sink this can discard
 // more than strictly necessary. That is the trade DropOldest exists to make.
 func (b *Buffer[T]) dropOldest(n, size int64) {
+	// Reservations include writes still staged for commit. A rollback gives
+	// their LSNs back, so a floor past the committed tail could discard a
+	// later write that reuses one of those numbers.
+	durable := b.log.DurableLSN()
 	records := b.pendingRecords.Load()
 	if records <= 0 {
 		return
@@ -746,7 +756,7 @@ func (b *Buffer[T]) dropOldest(n, size int64) {
 	// always just below the oldest record still pending, and the records above
 	// it are consecutive.
 	want := min(max(n+n/4+1, size/avg), records)
-	b.raiseFloor(b.acks.mark() + 1 + uint64(want))
+	b.raiseFloor(min(b.acks.mark()+uint64(want), durable) + 1)
 	b.nudge()
 }
 

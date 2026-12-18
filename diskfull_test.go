@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -353,5 +354,125 @@ func TestDiskFullExitsWhenBufferFails(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Write stayed stuck in onDiskFull after the buffer failed")
+	}
+}
+
+func TestDiskFullAfterRotationReclaimsCheckpointedSegment(t *testing.T) {
+	var full atomic.Bool
+	var checkpoints atomic.Int32
+	// Drive the checkpoint ticks by hand so the rotation falls between them.
+	b := openBuf(t, t.TempDir(), &recorder{}, fast(
+		WithFlush(1, 0, time.Hour),
+		WithSegmentBytes(10),
+		WithCheckpointInterval(time.Hour),
+		WithObserver(Observer{OnCheckpoint: func(uint64) { checkpoints.Add(1) }}),
+		WithOnFull(Reject()),
+		withWriteFault(enospcAfter(&full)),
+	)...)
+	defer closeBuf(t, b)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := b.Write(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.persist()
+	if b.Stats().Checkpoint != 1 || b.log.FirstLSN() != 1 {
+		t.Fatal("expected a checkpointed record in the active segment")
+	}
+	full.Store(true)
+	if err := b.Write(ctx, "b"); !errors.Is(err, ErrDiskFull) {
+		t.Fatalf("write after rotation = %v, want ErrDiskFull", err)
+	}
+	b.persist()
+	if b.log.FirstLSN() != 2 || checkpoints.Load() != 1 {
+		t.Fatalf("first LSN = %d, checkpoints = %d, want 2 and 1", b.log.FirstLSN(), checkpoints.Load())
+	}
+	full.Store(false)
+	if err := b.Write(ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFailedCheckpointOnlyReclaimsPreviouslyCoveredSegments(t *testing.T) {
+	dir := t.TempDir()
+	b := openBuf(t, dir, &recorder{}, fast(
+		WithSegmentBytes(1), WithCheckpointInterval(time.Hour),
+	)...)
+	defer closeBuf(t, b)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, v := range []string{"a", "b", "c"} {
+		if err := b.Write(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if v == "a" {
+			b.persist()
+		}
+	}
+	// All three are acknowledged, but only the first has a durable checkpoint.
+	tmp := filepath.Join(dir, "CHECKPOINT.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b.persist()
+	if s := b.Stats(); s.CheckpointErr == nil || s.Checkpoint != 1 || b.log.FirstLSN() != 2 {
+		t.Fatalf("failed checkpoint: first LSN = %d, stats = %+v", b.log.FirstLSN(), s)
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	b.persist()
+	if s := b.Stats(); s.CheckpointErr != nil || s.Checkpoint != 3 || b.log.FirstLSN() != 3 {
+		t.Fatalf("checkpoint retry: first LSN = %d, stats = %+v", b.log.FirstLSN(), s)
+	}
+}
+
+func TestDropOldestSparesReplacementAfterRollback(t *testing.T) {
+	// The first writer has reserved all capacity. Keep its commit in flight
+	// until the next writer has tried to evict it at least once.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started, rollback := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	fault := withWriteFault(func(f *os.File, p []byte) (int, error) {
+		if isSegment(f) && first.CompareAndSwap(false, true) {
+			close(started)
+			select {
+			case <-rollback:
+				return 0, syscall.EIO
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		return f.Write(p)
+	})
+	sink := &recorder{}
+	b := openBuf(t, t.TempDir(), sink, WithSync(SyncAlways, 0), WithCapacity(1, 0), fault,
+		WithOnFull(PolicyFunc(func(_ context.Context, s State) Decision {
+			if s.Attempt == 2 {
+				close(rollback)
+			}
+			return DecisionDropOldest
+		})))
+	firstErr := make(chan error, 1)
+	go func() { firstErr <- b.Write(ctx, "rolled back") }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	replacementErr := b.Write(ctx, "replacement")
+	closeBuf(t, b)
+	if err := <-firstErr; !errors.Is(err, syscall.EIO) || replacementErr != nil {
+		t.Fatalf("first write = %v, replacement = %v", err, replacementErr)
+	}
+	if got := sink.seen(); len(got) != 1 || got[0] != "replacement" || b.Stats().Dropped != 0 {
+		t.Fatalf("delivered %v, dropped %d, want only the replacement delivered", got, b.Stats().Dropped)
 	}
 }

@@ -46,6 +46,7 @@ func (b *Buffer[T]) flusher(from uint64) {
 
 	var (
 		records   []T
+		sizes     []int64 // encoded bytes per record, for trimming a prefix
 		id        uint64
 		wantLSN   uint64 // the LSN that would extend the batch being filled
 		rangeFrom = from
@@ -56,11 +57,6 @@ func (b *Buffer[T]) flusher(from uint64) {
 		expired   bool
 		draining  bool
 		cut       bool // a discontinuity ends this batch early
-
-		// A decode failure the handler answered with StopBuffer ends the flusher
-		// once the good records already read have been dispatched.
-		stopLSN uint64
-		stopErr error
 
 		// A record read across a discontinuity belongs to the next batch, so it
 		// is held over rather than re-read.
@@ -96,6 +92,7 @@ func (b *Buffer[T]) flusher(from uint64) {
 		if hasHeld && len(records) == 0 {
 			startBatch(heldLSN)
 			records = append(records, held)
+			sizes = append(sizes, heldSize)
 			wantLSN = heldLSN + 1
 			nbytes += heldSize
 			rangeTo = heldLSN
@@ -124,10 +121,14 @@ func (b *Buffer[T]) flusher(from uint64) {
 				// ask to stop instead and keep it for a codec that understands
 				// it, which is what a codec changed between runs needs.
 				if action, herr := b.decodeFailure(lsn, payload, derr); action == StopBuffer {
-					// A handler that panicked stops too: it never said the
-					// record could go, so it stays for the next Open.
-					stopLSN, stopErr = lsn, cmp.Or(herr, derr)
-					break
+					// A delivery retrying forever may hold the only slot.
+					// Leave any partial batch for replay instead of waiting
+					// for that slot before publishing the failure.
+					b.fail(fmt.Errorf("batch: decode record %d: %w", lsn, cmp.Or(herr, derr)))
+					if len(records) == 0 && rangeTo >= rangeFrom {
+						b.complete(rangeFrom, rangeTo, skipCount, skipBytes)
+					}
+					return
 				}
 				b.dropped(1, ReasonDecode)
 				skip = true
@@ -158,51 +159,32 @@ func (b *Buffer[T]) flusher(from uint64) {
 				continue
 			}
 			records = append(records, v)
+			sizes = append(sizes, size)
 			wantLSN++
 			nbytes += size
 			rangeTo = lsn
 		}
 
-		if stopErr != nil {
-			// Everything already read is settled either way, so hand it on
-			// before stopping: rangeTo is the last LSN decided, which is
-			// strictly below the record that stopped us. That record and
-			// everything after it stay unacknowledged, so the low-water mark
-			// cannot pass them, persist cannot truncate them away, and the next
-			// Open replays them.
-			switch {
-			case len(records) > 0:
-				b.dispatch(pending[T]{
-					records:   records,
-					id:        id,
-					rangeFrom: rangeFrom,
-					rangeTo:   rangeTo,
-					count:     int64(len(records)),
-					bytes:     nbytes,
-					skipCount: skipCount,
-					skipBytes: skipBytes,
-				})
-			case rangeTo >= rangeFrom:
-				// Only skipped records so far. Acknowledge them rather than
-				// letting the next Open read and re-drop what this pass already
-				// counted.
-				b.complete(rangeFrom, rangeTo, skipCount, skipBytes)
+		// Until dispatch, the records are still ours to split. startBatch
+		// already acknowledged any gap before id. A trailing skip, if any,
+		// stays with the suffix and its acknowledgement range.
+		if floor := b.floor.Load(); len(records) > 0 && id < floor {
+			n := int(min(floor-id, uint64(len(records))))
+			var freed int64
+			for _, size := range sizes[:n] {
+				freed += size
 			}
-			b.fail(fmt.Errorf("batch: decode record %d: %w", stopLSN, stopErr))
-			return
-		}
-
-		// DropOldest may have raised the floor past records sitting in the
-		// flusher's partial batch. Abandon them directly rather than waiting
-		// out flushInterval or taking a delivery slot only for deliver to drop
-		// them.
-		if len(records) > 0 && id < b.floor.Load() {
-			b.dropped(len(records), ReasonPolicy)
-			b.complete(rangeFrom, rangeTo, int64(len(records))+skipCount, nbytes+skipBytes)
-			records, nbytes, expired, cut = records[:0], 0, false, false
-			rangeFrom = rangeTo + 1
-			skipCount, skipBytes = 0, 0
-			continue
+			b.dropped(n, ReasonPolicy)
+			id += uint64(n)
+			b.complete(rangeFrom, id-1, int64(n), freed)
+			rangeFrom = id
+			nbytes -= freed
+			clear(records[:n])
+			records, sizes = records[n:], sizes[n:]
+			if len(records) == 0 {
+				expired, cut = false, false
+			}
+			continue // a previously full batch may now have room for more
 		}
 
 		// Flush wants everything out now; treat the interval as elapsed rather
@@ -213,7 +195,23 @@ func (b *Buffer[T]) flusher(from uint64) {
 
 		full := len(records) >= b.cfg.flushRecords || nbytes >= int64(b.cfg.flushBytes)
 		if len(records) > 0 && (full || expired || draining || cut) {
-			if !b.dispatch(pending[T]{
+			select {
+			case b.sem <- struct{}{}:
+			case <-b.failed:
+				return
+			case <-b.abort:
+				return
+			}
+			// A delivery may have failed or the floor moved while we waited.
+			if b.aborting() {
+				<-b.sem
+				return
+			}
+			if id < b.floor.Load() {
+				<-b.sem
+				continue // trim before handing the batch to the sink
+			}
+			b.dispatch(pending[T]{
 				records:   records,
 				id:        id,
 				rangeFrom: rangeFrom,
@@ -222,10 +220,9 @@ func (b *Buffer[T]) flusher(from uint64) {
 				bytes:     nbytes,
 				skipCount: skipCount,
 				skipBytes: skipBytes,
-			}) {
-				return // aborted: the range stays unacknowledged and replays
-			}
-			records, nbytes, expired, cut = records[:0], 0, false, false
+			})
+			records, sizes = records[:0], sizes[:0]
+			nbytes, expired, cut = 0, false, false
 			rangeFrom = rangeTo + 1
 			skipCount, skipBytes = 0, 0
 			continue
@@ -260,32 +257,16 @@ func (b *Buffer[T]) flusher(from uint64) {
 	}
 }
 
-// dispatch hands a batch to a delivery goroutine, blocking while MaxInFlight
-// deliveries are already outstanding. It returns false if the buffer was
-// aborted while waiting, in which case the flusher must stop.
-func (b *Buffer[T]) dispatch(p pending[T]) bool {
+// dispatch hands a batch and its acquired delivery slot to a goroutine.
+func (b *Buffer[T]) dispatch(p pending[T]) {
 	// The flusher reuses its slice, so the batch handed to the sink is a copy.
 	batch := Batch[T]{ID: p.id, LogID: b.log.ID(), Records: slices.Clone(p.records)}
 	p.records = nil
 
-	select {
-	case b.sem <- struct{}{}:
-	case <-b.failed:
-		return false // buffer failed; leave the range unacknowledged for replay
-	case <-b.abort:
-		return false // leave the range unacknowledged; it replays on the next open
-	}
-	// A failing delivery may have released its slot right after calling fail;
-	// do not launch another delivery against a buffer that has already failed.
-	if b.err() != nil {
-		<-b.sem
-		return false
-	}
 	b.deliveries.Go(func() {
 		defer func() { <-b.sem }()
 		b.deliver(batch, p)
 	})
-	return true
 }
 
 func (b *Buffer[T]) deliver(batch Batch[T], p pending[T]) {
@@ -303,6 +284,9 @@ func (b *Buffer[T]) deliver(batch Batch[T], p pending[T]) {
 	}()
 
 	for attempt := 1; ; attempt++ {
+		if b.aborting() {
+			return
+		}
 		// The floor is compared against the first record, not against rangeFrom:
 		// the range also covers LSNs that carry no record — skipped ones, and
 		// the gap recovery leaves — and a floor raised into those would abandon
@@ -322,11 +306,8 @@ func (b *Buffer[T]) deliver(batch Batch[T], p pending[T]) {
 			b.sinkPanicked(batch, p, attempt, false, started, perr)
 			return
 		}
-		// Close closes abort before it cancels the delivery context, so an
-		// error the cancellation caused always finds aborting already true.
-		// That error is the shutdown talking, not the sink's verdict, and the
-		// handler is not asked about it: it could block the shutdown or act on
-		// an answer the buffer is going to discard.
+		// Both Close and fail publish the stop before cancelling delivery.
+		// Never classify a cancellation caused by either one.
 		var d RetryDecision
 		if !b.aborting() {
 			d = b.classify(SinkFailure{
@@ -373,16 +354,7 @@ func (b *Buffer[T]) deliver(batch Batch[T], p pending[T]) {
 		b.counters.retries.Add(1)
 
 		if b.aborting() {
-			// Close cancelled the delivery context, so this error is the
-			// shutdown talking, not the sink's verdict on the batch. Retries
-			// are not exhausted and the records are not dead letters: leave the
-			// range unacknowledged and let the next open replay it.
-			//
-			// A handler shown a cancelled context could reasonably call it
-			// permanent, and disposing of records on that answer during a
-			// shutdown is the same bug as counting one as retries running out.
-			// A genuine error that raced the abort was classified above, and
-			// that answer is discarded here for the same reason.
+			// Leave the range for replay even on the last allowed attempt.
 			return
 		}
 
@@ -500,6 +472,9 @@ func (b *Buffer[T]) deadLetter(batch Batch[T], p pending[T]) {
 	}
 	bo := b.cfg.deadLetterBackoff()
 	for attempt := 1; ; attempt++ {
+		if b.aborting() {
+			return
+		}
 		if p.id < b.floor.Load() {
 			// DropOldest cut into this batch while it was waiting on the
 			// dead-letter sink. Abandoning it whole is what frees the capacity
@@ -637,15 +612,13 @@ func (b *Buffer[T]) completeRange(p pending[T]) {
 	b.complete(p.rangeFrom, p.rangeTo, p.count+p.skipCount, p.bytes+p.skipBytes)
 }
 
-// aborting reports whether Close has stopped waiting for deliveries. A sink
-// error that arrives after that is the shutdown talking, not the sink's verdict
-// on the batch.
+// aborting reports whether Close or a fatal failure has stopped delivery.
 func (b *Buffer[T]) aborting() bool {
 	select {
 	case <-b.abort:
 		return true
 	default:
-		return false
+		return b.err() != nil
 	}
 }
 
@@ -679,33 +652,38 @@ func (b *Buffer[T]) checkpointer() {
 
 // persist writes the low-water mark and drops the log segments below it.
 //
-// Neither step is fatal if it fails. On a full disk the checkpoint write is
-// exactly what cannot happen, and it is also the only route back to free space,
-// so the error is recorded and the next tick tries again. Truncating before the
-// checkpoint is durable would lose records on a crash, which is why the order
-// cannot be swapped to free space sooner.
+// Rotation can make the old active segment eligible for removal even when
+// the first write to its successor failed. Always try to reclaim space up to
+// the durable checkpoint, even if the mark hasn't moved or writing it failed.
 func (b *Buffer[T]) persist() {
-	low := b.acks.mark()
-	if low == 0 || low == b.lastCP.Load() {
-		return
+	last, target := b.lastCP.Load(), b.acks.mark()
+	durable := last
+	if target > last {
+		if err := wal.WriteCheckpoint(b.dir, target); err != nil {
+			b.noteRetryable(fmt.Errorf("batch: write checkpoint: %w", err))
+		} else {
+			durable = target
+		}
 	}
-	if err := wal.WriteCheckpoint(b.dir, low); err != nil {
-		b.noteRetryable(fmt.Errorf("batch: write checkpoint: %w", err))
-		return
+	first := b.log.FirstLSN()
+	err := b.log.Truncate(durable + 1)
+	if first != b.log.FirstLSN() {
+		b.nudge() // release a reader still holding the old segment open
+		b.space.signal()
 	}
-	if err := b.log.Truncate(low + 1); err != nil {
+	if err != nil {
 		b.noteRetryable(fmt.Errorf("batch: truncate log: %w", err))
 		return
 	}
-	// lastCP advances only once truncation has succeeded too. Rewriting the
-	// checkpoint on a retry is idempotent, and leaving lastCP behind is what
-	// makes the next tick retry a failed truncation instead of skipping it.
-	b.lastCP.Store(low)
-	b.clearRetryable()
-	b.checkpointed(low)
-	// Truncation is what actually returns space to the filesystem, so it is the
-	// wakeup a writer parked on a full disk is waiting for.
-	b.space.signal()
+	if durable == target {
+		b.clearRetryable()
+	}
+	if durable > last {
+		// Publish only after both steps succeed. A failed truncation must
+		// still produce one checkpoint notification when the retry succeeds.
+		b.lastCP.Store(durable)
+		b.checkpointed(durable)
+	}
 }
 
 // Flush waits until every record written before the call has been resolved:
@@ -732,7 +710,7 @@ func (b *Buffer[T]) Flush(ctx context.Context) error {
 			return err
 		}
 		if b.aborting() {
-			return ErrClosed
+			return cmp.Or(b.err(), ErrClosed)
 		}
 		b.forceFlush.Store(true)
 		b.nudge()
@@ -927,6 +905,8 @@ func (b *Buffer[T]) retryableErr() error {
 func (b *Buffer[T]) fail(err error) {
 	if b.fatalErr.CompareAndSwap(nil, &err) {
 		close(b.failed)
+		b.deliverCancel()
+		b.closingCancel()
 	}
 	b.space.signal()
 	b.progress.signal()

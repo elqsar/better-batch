@@ -70,6 +70,12 @@ func (r *Reader) Next() (uint64, []byte, error) {
 	if r.nextLSN > r.durable {
 		r.refresh()
 		if r.nextLSN > r.durable {
+			// A rotation can succeed even when writing the new segment fails.
+			// Don't pin the old file's blocks until another append succeeds:
+			// the writer may need that space to make progress.
+			if r.f != nil && r.path != r.views[len(r.views)-1].path {
+				r.Close()
+			}
 			return 0, nil, ErrNoData
 		}
 	}
@@ -107,7 +113,9 @@ func (r *Reader) Next() (uint64, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	payload := rec[headerSize:]
+	// A decoder appending to its input must not overwrite the next header
+	// in the shared read window.
+	payload := rec[headerSize:len(rec):len(rec)]
 	if checksum(length, payload) != crc {
 		return 0, nil, ErrCorrupt
 	}

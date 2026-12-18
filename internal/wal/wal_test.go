@@ -411,6 +411,70 @@ func TestReaderFollowsWriter(t *testing.T) {
 	}
 }
 
+func TestReaderAppendCannotOverwriteNextRecord(t *testing.T) {
+	l := open(t, t.TempDir(), Options{SyncMode: SyncNever})
+	if _, err := l.AppendBatch(context.Background(), [][]byte{[]byte("a"), []byte("b")}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := l.NewReader(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	_, p, err := r.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(append(p, '!')); got != "a!" {
+		t.Fatalf("first payload with suffix = %q", got)
+	}
+	if _, p, err := r.Next(); err != nil || string(p) != "b" {
+		t.Fatalf("next payload = %q, %v, want b", p, err)
+	}
+}
+
+func TestReaderReleasesOldSegmentWhenRotationWriteFails(t *testing.T) {
+	var full atomic.Bool
+	l := open(t, t.TempDir(), Options{
+		SyncMode: SyncNever, MaxSegmentBytes: 10,
+		WriteFunc: func(f *os.File, p []byte) (int, error) {
+			if full.Load() {
+				return 0, syscall.ENOSPC
+			}
+			return f.Write(p)
+		},
+	})
+	ctx := context.Background()
+	if _, err := l.Append(ctx, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	r, err := l.NewReader(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, _, err := r.Next(); err != nil {
+		t.Fatal(err)
+	}
+	full.Store(true)
+	if _, err := l.Append(ctx, []byte("b")); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("write after rotation = %v, want ENOSPC", err)
+	}
+	if err := l.Truncate(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.Next(); !errors.Is(err, ErrNoData) || r.f != nil {
+		t.Fatalf("idle reader should release the removed file, f=%v, err=%v", r.f, err)
+	}
+	full.Store(false)
+	if _, err := l.Append(ctx, []byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	if lsn, p, err := r.Next(); err != nil || lsn != 2 || string(p) != "b" {
+		t.Fatalf("next record = %d, %q, %v, want 2, b", lsn, p, err)
+	}
+}
+
 func TestDirectoryLockIsExclusive(t *testing.T) {
 	if !lockEnforced {
 		t.Skip("the directory lock is flock; other platforms leave single-writer to the caller")
