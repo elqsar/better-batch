@@ -796,7 +796,6 @@ func TestCancelledWriteSettlesAsAccepted(t *testing.T) {
 	// A sync interval far longer than the write's deadline guarantees the round
 	// is still in flight when the writer gives up.
 	b := openBuf(t, t.TempDir(), sink, fast(WithSync(SyncPeriodic, time.Second))...)
-	defer closeBuf(t, b)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
@@ -810,6 +809,10 @@ func TestCancelledWriteSettlesAsAccepted(t *testing.T) {
 	}
 
 	waitFor(t, 5*time.Second, func() bool { return len(sink.seen()) == 1 })
+	// The sink records the batch before Flush returns, and the buffer settles
+	// its accounting only after that. Close waits for every delivery to finish,
+	// so a second release would have happened by the time Stats is read.
+	closeBuf(t, b)
 
 	s := b.Stats()
 	if s.PendingRecords != 0 || s.PendingBytes != 0 {
