@@ -178,6 +178,10 @@ type Buffer[T any] struct {
 	closeOnce sync.Once
 	closeErr  error // set inside closeOnce; every Close returns it
 	lastCP    atomic.Uint64
+	// durableCP is the checkpoint on disk, which can run ahead of lastCP
+	// when a truncation fails after the write. Only persist touches it, and
+	// persist runs on the checkpointer or after it has stopped.
+	durableCP uint64
 	fatalErr  atomic.Pointer[error]
 	cpErr     atomic.Pointer[error]
 
@@ -256,11 +260,21 @@ func Open[T any](dir string, sink Sink[T], codec Codec[T], opts ...Option) (*Buf
 	if first := log.FirstLSN(); first > 0 {
 		checkpoint = max(checkpoint, first-1)
 	}
-	// Persist a correction in either direction. A raised mark must cover any
-	// empty head segment Truncate removes below. If only CHECKPOINT survived
-	// and numbering restarted, leaving the old higher mark on disk would
-	// skip new, unacknowledged records on the next Open.
-	if checkpoint != persisted {
+	// Persist a correction in either direction, ordered against the truncate
+	// so each step is covered by the mark already on disk.
+	//
+	// A raised mark is written first: it must cover any empty head segment
+	// Truncate removes, or the check above fails the next Open.
+	//
+	// A lowered mark is written after: if only CHECKPOINT survived and
+	// numbering restarted, leaving the old higher mark on disk would skip new,
+	// unacknowledged records on the next Open. But everything Truncate removes
+	// is at or below both marks, so it can safely go first, and on a full disk
+	// it has to: freeing acknowledged segments is what makes room for the
+	// checkpoint write. A crash in between leaves the higher mark with a log
+	// that starts at or below the lower one, which the next Open corrects the
+	// same way.
+	if checkpoint > persisted {
 		if err := wal.WriteCheckpoint(dir, checkpoint); err != nil {
 			log.Close()
 			return nil, err
@@ -270,6 +284,12 @@ func Open[T any](dir string, sink Sink[T], codec Codec[T], opts ...Option) (*Buf
 	if err := log.Truncate(checkpoint + 1); err != nil {
 		log.Close()
 		return nil, err
+	}
+	if checkpoint < persisted {
+		if err := wal.WriteCheckpoint(dir, checkpoint); err != nil {
+			log.Close()
+			return nil, err
+		}
 	}
 
 	b := &Buffer[T]{
@@ -297,6 +317,7 @@ func Open[T any](dir string, sink Sink[T], codec Codec[T], opts ...Option) (*Buf
 	b.deliverCtx, b.deliverCancel = context.WithCancel(context.Background())
 	b.closingCtx, b.closingCancel = context.WithCancel(context.Background())
 	b.lastCP.Store(checkpoint)
+	b.durableCP = checkpoint
 	b.floor.Store(checkpoint + 1)
 
 	// Capacity limits have to account for a backlog inherited from the previous

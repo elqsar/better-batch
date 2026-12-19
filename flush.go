@@ -655,16 +655,21 @@ func (b *Buffer[T]) checkpointer() {
 // Rotation can make the old active segment eligible for removal even when
 // the first write to its successor failed. Always try to reclaim space up to
 // the durable checkpoint, even if the mark hasn't moved or writing it failed.
+//
+// The durable checkpoint is tracked apart from lastCP: when a write succeeds
+// but the truncation after it fails, a retry whose write then fails (a full
+// disk) must still truncate up to the mark already on disk, not the older one
+// last reported.
 func (b *Buffer[T]) persist() {
 	last, target := b.lastCP.Load(), b.acks.mark()
-	durable := last
-	if target > last {
+	if target > b.durableCP {
 		if err := wal.WriteCheckpoint(b.dir, target); err != nil {
 			b.noteRetryable(fmt.Errorf("batch: write checkpoint: %w", err))
 		} else {
-			durable = target
+			b.durableCP = target
 		}
 	}
+	durable := b.durableCP
 	first := b.log.FirstLSN()
 	err := b.log.Truncate(durable + 1)
 	if first != b.log.FirstLSN() {
