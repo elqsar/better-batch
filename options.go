@@ -183,7 +183,8 @@ func WithSegmentBytes(n int64) Option {
 	return func(c *config) { c.wal.MaxSegmentBytes = n }
 }
 
-// WithMaxRecordBytes caps the encoded size of a single record.
+// WithMaxRecordBytes caps the encoded size of a single record. An oversized
+// record fails the entire write with ErrTooLarge before the policy runs.
 func WithMaxRecordBytes(n int) Option {
 	return func(c *config) { c.wal.MaxRecordBytes = n }
 }
@@ -292,6 +293,7 @@ func WithDeadLetterRetry(b Backoff, maxAttempts int) Option {
 // moving at the cost of the record. Returning StopBuffer instead keeps the
 // record: delivery halts, the buffer fails, and nothing at or after that LSN is
 // acknowledged, so a restart with a codec that understands it delivers it.
+// Any earlier records in the partial batch are also left for replay.
 //
 // The handler runs on the flusher's goroutine, so blocking in it blocks
 // delivery, and calling back into the Buffer from it will deadlock.
@@ -328,8 +330,8 @@ func WithOnDecodeFailure(f func(DecodeFailure) DecodeAction) Option {
 // else's error type needs, since it can match on that type from the outside.
 //
 // It runs on the delivery goroutine, after the sink call it is deciding about,
-// and never for an error caused by Close cancelling delivery — that error is
-// the shutdown talking, not the sink's verdict. Calling back into the Buffer
+// and never for an error caused by the buffer cancelling delivery during
+// shutdown or after a fatal failure. Calling back into the Buffer
 // from it will deadlock, and WithAsyncObserver does not help: the buffer acts
 // on what this returns, so it has to be answered before the batch can move on.
 func WithOnSinkError(f func(SinkFailure) RetryDecision) Option {

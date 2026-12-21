@@ -117,6 +117,11 @@ type Options struct {
 	// half-finished rotation would otherwise be left behind. Nil in production.
 	SyncFunc func(*os.File) error
 
+	// RemoveFunc replaces the removal of a segment file by Truncate, so a test
+	// can make reclaiming space fail without failing every other write in the
+	// directory. Nil in production.
+	RemoveFunc func(path string) error
+
 	// Salvage, when set, makes Open cut damage out of the log instead of
 	// refusing to open it. A segment with a bad record that is not a torn tail —
 	// a checksum failure with intact data after it, or a segment cut short that
@@ -340,6 +345,10 @@ func (l *Log) recover() error {
 	l.durable = lastRecordLSN(l.segs)
 	return nil
 }
+
+// MaxRecordBytes includes the default applied by Open, so a caller can reject
+// an impossible write before reserving space or evicting other records.
+func (l *Log) MaxRecordBytes() int { return l.opts.MaxRecordBytes }
 
 // Append stages a record and returns once it is durable, along with its LSN.
 //
@@ -733,10 +742,14 @@ func (l *Log) Truncate(upto uint64) error {
 	// Files go first: a segment leaves the in-memory list only once its file is
 	// gone, so a failed removal is retried by the next Truncate instead of
 	// leaving an orphan on disk until the next Open.
+	remove := os.Remove
+	if l.opts.RemoveFunc != nil {
+		remove = l.opts.RemoveFunc
+	}
 	removed := 0
 	var rerr error
 	for _, s := range doomed {
-		if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
+		if err := remove(s.path); err != nil && !os.IsNotExist(err) {
 			rerr = err
 			break
 		}

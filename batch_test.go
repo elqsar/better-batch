@@ -796,7 +796,6 @@ func TestCancelledWriteSettlesAsAccepted(t *testing.T) {
 	// A sync interval far longer than the write's deadline guarantees the round
 	// is still in flight when the writer gives up.
 	b := openBuf(t, t.TempDir(), sink, fast(WithSync(SyncPeriodic, time.Second))...)
-	defer closeBuf(t, b)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
@@ -810,6 +809,10 @@ func TestCancelledWriteSettlesAsAccepted(t *testing.T) {
 	}
 
 	waitFor(t, 5*time.Second, func() bool { return len(sink.seen()) == 1 })
+	// The sink records the batch before Flush returns, and the buffer settles
+	// its accounting only after that. Close waits for every delivery to finish,
+	// so a second release would have happened by the time Stats is read.
+	closeBuf(t, b)
 
 	s := b.Stats()
 	if s.PendingRecords != 0 || s.PendingBytes != 0 {
@@ -1676,8 +1679,8 @@ func TestDecodeFailureStopsAndReplays(t *testing.T) {
 		t.Fatalf("Close against a failing sink = %v, want its deadline", err)
 	}
 
-	// Round two: the new build's codec cannot read what the old one wrote. The
-	// records ahead of the poisoned one still go, then delivery stops.
+	// Round two: the new build's codec cannot read what the old one wrote.
+	// Any undispatched prefix stays in the log along with the poisoned record.
 	var quarantined atomic.Value
 	second := &recorder{}
 	b2, err := Open[string](dir, second, poisonCodec{}, fast(
@@ -1704,7 +1707,7 @@ func TestDecodeFailureStopsAndReplays(t *testing.T) {
 	}
 
 	// Round three: the codec understands them again. Everything the stopped
-	// buffer held back must arrive, poisoned record first.
+	// buffer held back must arrive in order.
 	third := &recorder{}
 	b3 := openBuf(t, dir, third, fast()...)
 	defer closeBuf(t, b3)
@@ -1719,6 +1722,43 @@ func TestDecodeFailureStopsAndReplays(t *testing.T) {
 	}
 	if got := slices.Concat(second.seen(), third.seen()); !slices.Equal(got, want) {
 		t.Fatalf("across the three opens the sinks saw %q, want %q: no record may be lost to a codec change", got, want)
+	}
+}
+
+func TestStopBufferDoesNotWaitForADeliverySlot(t *testing.T) {
+	dir := t.TempDir()
+	sink := &recorder{}
+	sink.fail(errSink)
+	b, err := Open[string](dir, sink, poisonCodec{}, fast(
+		WithFlush(2, 0, time.Hour),
+		WithRetry(Backoff{Initial: time.Hour}, 0),
+		WithOnDecodeFailure(func(DecodeFailure) DecodeAction { return StopBuffer }),
+	)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	defer b.Close(ctx)
+	// The first two records hold the only delivery slot. The third is a
+	// partial batch when the fourth stops the flusher.
+	want := []string{"a", "b", "c", "poison"}
+	if err := b.WriteBatch(ctx, want...); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Flush(ctx); err == nil || !strings.Contains(err.Error(), "decode record 4") {
+		t.Fatalf("Flush = %v, want the decode failure", err)
+	}
+	if err := b.Write(ctx, "late"); !errors.Is(err, ErrFailed) {
+		t.Fatalf("write after StopBuffer = %v, want ErrFailed", err)
+	}
+	if err := b.Close(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("Close = %v, want a prompt failure", err)
+	}
+	up := &recorder{}
+	closeBuf(t, openBuf(t, dir, up))
+	if got := up.seen(); !slices.Equal(got, want) {
+		t.Fatalf("replayed %v, want %v", got, want)
 	}
 }
 
@@ -1766,6 +1806,8 @@ func TestOversizedWriteFailsUnderEveryPolicy(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			b := openBuf(t, t.TempDir(), &recorder{}, fast(
 				WithCapacity(5, 0),
+				WithMaxRecordBytes(2),
+				WithFlush(10, 0, time.Hour),
 				WithOnFull(p),
 			)...)
 			defer closeBuf(t, b)
@@ -1777,6 +1819,18 @@ func TestOversizedWriteFailsUnderEveryPolicy(t *testing.T) {
 			}
 			if s := b.Stats(); s.Written != 0 {
 				t.Fatalf("Written = %d, want 0; the write was refused, so nothing was accepted", s.Written)
+			}
+
+			// The batch would fit in an empty buffer, but one record never
+			// can. No policy should touch the existing backlog to admit it.
+			if err := b.WriteBatch(ctx, "aa", "bb", "cc", "dd", "ee"); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.WriteBatch(ctx, "ok", "big"); !errors.Is(err, ErrTooLarge) {
+				t.Fatalf("oversized record at capacity: %v, want ErrTooLarge", err)
+			}
+			if s := b.Stats(); s.Dropped != 0 || s.PendingRecords != 5 {
+				t.Fatalf("oversized record changed the backlog: %+v", s)
 			}
 		})
 	}
@@ -2619,33 +2673,57 @@ func TestFlushReturnsErrClosedWhenCloseAborts(t *testing.T) {
 	}
 }
 
+type notifyCodec struct {
+	StringCodec
+	decoded chan string
+}
+
+func (c notifyCodec) Decode(src []byte) (string, error) {
+	v := string(src)
+	c.decoded <- v
+	return v, nil
+}
+
 func TestDropOldestShedsBufferedPartialBatchImmediately(t *testing.T) {
 	sink := &recorder{}
-	b := openBuf(t, t.TempDir(), sink, fast(
-		WithCapacity(10, 0),
-		// Batch trigger larger than capacity and a long flush interval: the
-		// first 10 records sit in the flusher's partial batch buffer.
+	decoded := make(chan string, 5)
+	b, err := Open[string](t.TempDir(), sink, notifyCodec{decoded: decoded}, fast(
+		WithCapacity(4, 0),
 		WithFlush(100, 0, time.Hour),
 		WithOnFull(DropOldest()),
 	)...)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer closeBuf(t, b)
-
-	ctx := context.Background()
-	for i := range 10 {
-		if err := b.Write(ctx, fmt.Sprintf("e%d", i)); err != nil {
-			t.Fatalf("Write %d: %v", i, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := b.WriteBatch(ctx, "a", "bbbb", "cc", "ddd"); err != nil {
+		t.Fatal(err)
+	}
+	// Ensure the flusher has read all four before raising the floor.
+	for range 4 {
+		select {
+		case <-decoded:
+		case <-ctx.Done():
+			t.Fatal("flusher did not read the partial batch")
 		}
 	}
-	// Let the flusher read all 10 into its local partial batch.
-	time.Sleep(30 * time.Millisecond)
-
-	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	if err := b.Write(wctx, "fresh"); err != nil {
-		t.Fatalf("Write 11 under DropOldest stalled on buffered partial batch: %v", err)
+	if err := b.Write(ctx, "x"); err != nil {
+		t.Fatal(err)
 	}
-	if b.Stats().Dropped == 0 {
-		t.Fatal("Stats.Dropped = 0; expected buffered partial batch to be shed")
+	// One slot plus one for headroom. The suffix keeps its original IDs.
+	if s := b.Stats(); s.Dropped != 2 || s.PendingRecords != 3 || s.PendingBytes != 6 {
+		t.Fatalf("after dropping the prefix: %+v", s)
+	}
+	if err := b.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := sink.seen(); !slices.Equal(got, []string{"cc", "ddd", "x"}) || sink.batches[0].ID != 3 {
+		t.Fatalf("delivered %+v, want [cc ddd x] starting at 3", sink.batches)
+	}
+	if s := b.Stats(); s.PendingRecords != 0 || s.PendingBytes != 0 {
+		t.Fatalf("suffix held capacity after flush: %+v", s)
 	}
 }
 
@@ -2715,6 +2793,7 @@ func TestFailBufferStopsExtraDispatchAndDoesNotHangClose(t *testing.T) {
 		if err := b.Write(context.Background(), "retryable"); err != nil {
 			t.Fatal(err)
 		}
+		waitFor(t, 5*time.Second, func() bool { return b.Stats().Retries > 0 })
 		if err := b.Write(context.Background(), "fatal"); err != nil {
 			t.Fatal(err)
 		}
@@ -2731,6 +2810,64 @@ func TestFailBufferStopsExtraDispatchAndDoesNotHangClose(t *testing.T) {
 			t.Fatal("Close(context.Background()) deadlocked on a sibling delivery retrying after FailBuffer")
 		}
 	})
+}
+
+func TestFailBufferCancelsOtherSinkCalls(t *testing.T) {
+	for _, deadLetter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deadLetter=%t", deadLetter), func(t *testing.T) {
+			dir := t.TempDir()
+			started := make(chan struct{})
+			wait := SinkFunc[string](func(ctx context.Context, _ Batch[string]) error {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			sink := SinkFunc[string](func(ctx context.Context, batch Batch[string]) error {
+				if batch.ID == 1 {
+					if deadLetter {
+						return ErrPermanent
+					}
+					return wait(ctx, batch)
+				}
+				select {
+				case <-started:
+					return errSink
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})
+			classify := func(f SinkFailure) RetryDecision {
+				if errors.Is(f.Err, ErrPermanent) {
+					return RetryDecision{Action: DeadLetterBatch}
+				}
+				if !errors.Is(f.Err, errSink) {
+					t.Errorf("classified a cancelled delivery: %v", f.Err)
+				}
+				return RetryDecision{Action: FailBuffer}
+			}
+			b := openBuf(t, dir, sink, fast(
+				WithFlush(1, 0, time.Hour), WithMaxInFlight(2),
+				WithRetry(Backoff{}, 1), WithDeadLetterRetry(Backoff{}, 1),
+				WithDeadLetter[string](wait), WithOnSinkError(classify),
+			)...)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := b.WriteBatch(ctx, "waiting", "fatal"); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Close(ctx); !errors.Is(err, errSink) {
+				t.Fatalf("Close = %v, want the fatal sink error", err)
+			}
+			if s := b.Stats(); s.Dropped != 0 || s.DeadLettered != 0 {
+				t.Fatalf("cancellation disposed of records: %+v", s)
+			}
+			up := &recorder{}
+			closeBuf(t, openBuf(t, dir, up))
+			if got := up.seen(); !slices.Equal(got, []string{"waiting", "fatal"}) {
+				t.Fatalf("replayed %v, want both records", got)
+			}
+		})
+	}
 }
 
 func TestConcurrentReserveDoesNotSpuriouslyReject(t *testing.T) {

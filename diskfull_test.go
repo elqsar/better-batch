@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/elqsar/better-batch/internal/wal"
 )
 
 // withWriteFault swaps the log's segment write so a test can simulate a full
@@ -353,5 +356,241 @@ func TestDiskFullExitsWhenBufferFails(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Write stayed stuck in onDiskFull after the buffer failed")
+	}
+}
+
+func TestDiskFullAfterRotationReclaimsCheckpointedSegment(t *testing.T) {
+	var full atomic.Bool
+	var checkpoints atomic.Int32
+	// Drive the checkpoint ticks by hand so the rotation falls between them.
+	b := openBuf(t, t.TempDir(), &recorder{}, fast(
+		WithFlush(1, 0, time.Hour),
+		WithSegmentBytes(10),
+		WithCheckpointInterval(time.Hour),
+		WithObserver(Observer{OnCheckpoint: func(uint64) { checkpoints.Add(1) }}),
+		WithOnFull(Reject()),
+		withWriteFault(enospcAfter(&full)),
+	)...)
+	defer closeBuf(t, b)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := b.Write(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	b.persist()
+	if b.Stats().Checkpoint != 1 || b.log.FirstLSN() != 1 {
+		t.Fatal("expected a checkpointed record in the active segment")
+	}
+	full.Store(true)
+	if err := b.Write(ctx, "b"); !errors.Is(err, ErrDiskFull) {
+		t.Fatalf("write after rotation = %v, want ErrDiskFull", err)
+	}
+	b.persist()
+	if b.log.FirstLSN() != 2 || checkpoints.Load() != 1 {
+		t.Fatalf("first LSN = %d, checkpoints = %d, want 2 and 1", b.log.FirstLSN(), checkpoints.Load())
+	}
+	full.Store(false)
+	if err := b.Write(ctx, "b"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFailedCheckpointOnlyReclaimsPreviouslyCoveredSegments(t *testing.T) {
+	dir := t.TempDir()
+	b := openBuf(t, dir, &recorder{}, fast(
+		WithSegmentBytes(1), WithCheckpointInterval(time.Hour),
+	)...)
+	defer closeBuf(t, b)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, v := range []string{"a", "b", "c"} {
+		if err := b.Write(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if v == "a" {
+			b.persist()
+		}
+	}
+	// All three are acknowledged, but only the first has a durable checkpoint.
+	tmp := filepath.Join(dir, "CHECKPOINT.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b.persist()
+	if s := b.Stats(); s.CheckpointErr == nil || s.Checkpoint != 1 || b.log.FirstLSN() != 2 {
+		t.Fatalf("failed checkpoint: first LSN = %d, stats = %+v", b.log.FirstLSN(), s)
+	}
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	b.persist()
+	if s := b.Stats(); s.CheckpointErr != nil || s.Checkpoint != 3 || b.log.FirstLSN() != 3 {
+		t.Fatalf("checkpoint retry: first LSN = %d, stats = %+v", b.log.FirstLSN(), s)
+	}
+}
+
+func TestDropOldestSparesReplacementAfterRollback(t *testing.T) {
+	// The first writer has reserved all capacity. Keep its commit in flight
+	// until the next writer has tried to evict it at least once.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started, rollback := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	fault := withWriteFault(func(f *os.File, p []byte) (int, error) {
+		if isSegment(f) && first.CompareAndSwap(false, true) {
+			close(started)
+			select {
+			case <-rollback:
+				return 0, syscall.EIO
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		return f.Write(p)
+	})
+	sink := &recorder{}
+	b := openBuf(t, t.TempDir(), sink, WithSync(SyncAlways, 0), WithCapacity(1, 0), fault,
+		WithOnFull(PolicyFunc(func(_ context.Context, s State) Decision {
+			if s.Attempt == 2 {
+				close(rollback)
+			}
+			return DecisionDropOldest
+		})))
+	firstErr := make(chan error, 1)
+	go func() { firstErr <- b.Write(ctx, "rolled back") }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	replacementErr := b.Write(ctx, "replacement")
+	closeBuf(t, b)
+	if err := <-firstErr; !errors.Is(err, syscall.EIO) || replacementErr != nil {
+		t.Fatalf("first write = %v, replacement = %v", err, replacementErr)
+	}
+	if got := sink.seen(); len(got) != 1 || got[0] != "replacement" || b.Stats().Dropped != 0 {
+		t.Fatalf("delivered %v, dropped %d, want only the replacement delivered", got, b.Stats().Dropped)
+	}
+}
+
+// withRemoveFault swaps how Truncate deletes segment files.
+func withRemoveFault(fn func(string) error) Option {
+	return func(c *config) { c.wal.RemoveFunc = fn }
+}
+
+func TestOpenLoweringCheckpointReclaimsBeforeWritingIt(t *testing.T) {
+	dir := t.TempDir()
+	stuck := &recorder{}
+	stuck.failAll.Store(true)
+	b := openBuf(t, dir, stuck, fast(WithSegmentBytes(1))...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, v := range []string{"a", "b", "c"} {
+		if err := b.Write(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	short, cancelShort := context.WithTimeout(ctx, 50*time.Millisecond)
+	_ = b.Close(short)
+	cancelShort()
+
+	// A checkpoint past everything that survived, as a crash under SyncNever
+	// leaves it. Open lowers it to the log's tail; records 1-3 sit in segments
+	// at or below both marks.
+	if err := wal.WriteCheckpoint(dir, 100); err != nil {
+		t.Fatal(err)
+	}
+	if segs, _ := filepath.Glob(filepath.Join(dir, "*.log")); len(segs) < 3 {
+		t.Fatalf("setup left %d segments, want one per record", len(segs))
+	}
+	tmp := filepath.Join(dir, "CHECKPOINT.tmp")
+	if err := os.Mkdir(tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open[string](dir, &recorder{}, stringCodec{}, fast(WithSegmentBytes(1))...); err == nil {
+		t.Fatal("Open succeeded without persisting the lowered checkpoint")
+	}
+	// The failed write must not have kept the covered segments on disk: on a
+	// full disk they are the room the write needs.
+	if segs, _ := filepath.Glob(filepath.Join(dir, "*.log")); len(segs) != 1 {
+		t.Fatalf("%d segments left after a failed Open, want only the tail", len(segs))
+	}
+
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
+	b2 := openBuf(t, dir, &recorder{}, fast(WithSegmentBytes(1))...)
+	defer closeBuf(t, b2)
+	if cp, err := wal.ReadCheckpoint(dir); err != nil || cp != 3 {
+		t.Fatalf("checkpoint after recovery = %d, %v; want 3", cp, err)
+	}
+}
+
+func TestFailedTruncateStillReclaimsUpToDurableCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	var removeFails atomic.Bool
+	var checkpoints atomic.Int32
+	b := openBuf(t, dir, &recorder{}, fast(
+		WithSegmentBytes(1),
+		WithCheckpointInterval(time.Hour),
+		WithObserver(Observer{OnCheckpoint: func(uint64) { checkpoints.Add(1) }}),
+		withRemoveFault(func(path string) error {
+			if removeFails.Load() {
+				return &fs.PathError{Op: "remove", Path: path, Err: syscall.EIO}
+			}
+			return os.Remove(path)
+		}),
+	)...)
+	defer closeBuf(t, b)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	write := func(vs ...string) {
+		t.Helper()
+		for _, v := range vs {
+			if err := b.Write(ctx, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := b.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("a", "b")
+	removeFails.Store(true)
+	b.persist() // checkpoint 2 reaches disk, truncation fails
+	if cp, _ := wal.ReadCheckpoint(dir); cp != 2 || b.log.FirstLSN() != 1 {
+		t.Fatalf("checkpoint %d, first LSN %d; want 2 written and nothing truncated", cp, b.log.FirstLSN())
+	}
+
+	// The disk fills: later checkpoint writes fail, removals work again.
+	removeFails.Store(false)
+	if err := os.Mkdir(filepath.Join(dir, "CHECKPOINT.tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write("c", "d")
+	for range 3 {
+		b.persist()
+	}
+	if first := b.log.FirstLSN(); first != 3 {
+		t.Fatalf("first LSN = %d, want 3: segments covered by the checkpoint on disk must be reclaimed", first)
+	}
+	if checkpoints.Load() != 1 || b.Stats().Checkpoint != 2 {
+		t.Fatalf("checkpoints = %d, Stats.Checkpoint = %d; want one notification for 2", checkpoints.Load(), b.Stats().Checkpoint)
+	}
+
+	if err := os.Remove(filepath.Join(dir, "CHECKPOINT.tmp")); err != nil {
+		t.Fatal(err)
+	}
+	b.persist()
+	if first := b.log.FirstLSN(); first != 4 || b.Stats().Checkpoint != 4 || checkpoints.Load() != 2 {
+		t.Fatalf("after recovery: first LSN %d, checkpoint %d, notifications %d; want 4 (the active segment), 4, 2",
+			first, b.Stats().Checkpoint, checkpoints.Load())
 	}
 }

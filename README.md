@@ -191,9 +191,9 @@ The same path handles a full **disk**, distinguished by `State.DiskFull`. Writes
 with `ErrDiskFull` under `Reject`, and the buffer stays usable: space comes back as the sink
 drains and segments are truncated.
 
-A write larger than the whole configured capacity is not a backpressure question at all: no
-amount of draining could admit it, so it fails immediately with `ErrTooLarge` under every
-policy rather than blocking for space that cannot exist.
+A write that exceeds the whole configured capacity or contains an encoded record larger
+than `WithMaxRecordBytes` fails with `ErrTooLarge` before the policy runs. It cannot evict
+any of the backlog.
 
 Custom policies see everything they need to shed intelligently:
 
@@ -214,9 +214,9 @@ batch.WithOnFull(batch.PolicyFunc(func(ctx context.Context, s batch.State) batch
 }))
 ```
 
-`DropOldest` drops records still in the log one at a time, but a batch already handed to the
-sink can only be abandoned whole, so under a failing sink it may discard more than strictly
-necessary.
+`DropOldest` only evicts committed records. It can discard the oldest part of a batch
+while the flusher is still assembling it. Once dispatched, a batch can only be abandoned
+whole, so under a failing sink the policy may discard more than strictly necessary.
 
 ## Retries and dead letters
 
@@ -290,9 +290,9 @@ batch.WithOnSinkError(func(f batch.SinkFailure) batch.RetryDecision {
 
 `RetryDecision.After` replaces the backoff for one attempt and does not stop the attempt
 limit counting, so a destination that keeps asking for more time still runs out of tries.
-The handler never sees an error caused by `Close` cancelling delivery — that error is the
-shutdown talking, not the sink's verdict, and disposing of records on it is a bug the buffer
-has had once already.
+When the buffer fails or `Close` reaches its deadline, the buffer cancels outstanding
+calls to both sinks. The handler never sees errors caused by that cancellation.
+Unacknowledged records stay in the log for replay.
 
 ## Connectors
 
@@ -706,12 +706,9 @@ batch.WithOnDecodeFailure(func(f batch.DecodeFailure) batch.DecodeAction {
 })
 ```
 
-`DropRecord` is the default behaviour, so quarantining costs nothing else. `StopBuffer` halts
-delivery instead: the buffer fails, nothing at or after that LSN is acknowledged, and a
-restart with a codec that understands the record delivers it and everything behind it. That
-is the choice for a buffer whose records must not be lost to a bad deploy — but a stopped
-buffer never drains, so `Write` then returns `ErrFailed` and the backlog stays on disk until
-you fix the codec.
+`DropRecord` is the default behaviour. `StopBuffer` fails the buffer immediately, and
+subsequent writes return `ErrFailed`. The next `Open` replays the undecodable record and
+everything behind it, along with any earlier records in the partially assembled batch.
 
 `f.Payload` aliases the read buffer and is only valid until the handler returns, and the
 handler runs on the flusher's goroutine — copy what you keep, and do not block.

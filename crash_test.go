@@ -3,6 +3,7 @@ package batch
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -319,6 +320,34 @@ func TestCheckpointWithoutLogSegmentsRecovers(t *testing.T) {
 
 	if got := len(sink.seen()); got != 5 {
 		t.Fatalf("delivered %d records, want 5; a mark left ahead of an empty log strands every write", got)
+	}
+}
+
+// A checkpoint left behind without segments or RESERVED belongs to the old
+// numbering. If the first new write never reaches the sink, the next Open
+// must not interpret that stale mark as an acknowledgement for it.
+func TestFreshLogResetsStaleCheckpointBeforeWriting(t *testing.T) {
+	dir := t.TempDir()
+	if err := wal.WriteCheckpoint(dir, 20); err != nil {
+		t.Fatal(err)
+	}
+	down := &recorder{}
+	down.fail(errSink)
+	b := openBuf(t, dir, down, WithSync(SyncAlways, 0),
+		WithOnSinkError(func(SinkFailure) RetryDecision { return RetryDecision{Action: FailBuffer} }))
+	if err := b.Write(context.Background(), "new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(context.Background()); !errors.Is(err, errSink) {
+		t.Fatalf("Close = %v, want the sink failure", err)
+	}
+	if cp, err := wal.ReadCheckpoint(dir); err != nil || cp != 0 {
+		t.Fatalf("checkpoint = %d, %v, want 0", cp, err)
+	}
+	up := &recorder{}
+	closeBuf(t, openBuf(t, dir, up))
+	if got := up.seen(); len(got) != 1 || got[0] != "new" {
+		t.Fatalf("replayed %v, want [new]", got)
 	}
 }
 
